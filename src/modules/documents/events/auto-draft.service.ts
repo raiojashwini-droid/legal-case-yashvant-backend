@@ -10,6 +10,8 @@ import { MatterService } from '../../matters/matter.service.js';
 import { AuthenticatedUser } from '../../auth/auth.types.js';
 import { TaskService } from '../../tasks/task.service.js';
 import { DraftService } from '../drafts/draft.service.js';
+import { AutomationCatalogService } from '../catalog/automation-catalog.service.js';
+import { CatalogEventRegistry } from './catalog-event-registry.js';
 import { PIWorkflowAutomationService } from '../../personal-injury/pi.workflow.js';
 import {
   DOCUMENT_EVENT,
@@ -25,6 +27,7 @@ import {
   ConflictSearchCompletedPayload,
   MatterCreatedFromIntakePayload,
   EvictionClosureReviewedPayload,
+  LienPayoffPayload,
 } from './event.types.js';
 import { DocumentEventBus, DomainEventContext } from './event-bus.js';
 
@@ -182,6 +185,54 @@ export class AutoDraftService {
         }
       }
     );
+
+    // Personal Injury: Genuine CAT-140 Lien Payoff Confirmation Request
+    DocumentEventBus.subscribe<LienPayoffPayload>(
+      DOCUMENT_EVENT.PI_LIEN_PAYOFF_RECORDED,
+      async (payload, context) => {
+        try {
+          const res = await AutoDraftService.handleLienPayoffRecorded(payload, context.user, {
+            ipAddress: context.ipAddress,
+            userAgent: context.userAgent,
+          });
+          if (res.errors.length) console.error('[AutoDraftService] LienPayoffRecorded errors:', res.errors);
+          if (res.skipped.length) console.log('[AutoDraftService] LienPayoffRecorded skipped:', res.skipped);
+          if (res.draftsCreated.length) console.log('[AutoDraftService] LienPayoffRecorded drafts:', res.draftsCreated.map((d) => d.draftCode));
+        } catch (e: any) {
+          console.error('[AutoDraftService] LienPayoffRecorded exception:', e);
+        }
+      }
+    );
+
+    // Universal Catalog Subscriptions: Wire all 300 Document Automation Catalog triggers
+    const catalogDefinitions = CatalogEventRegistry.getAllCatalogEventDefinitions();
+    for (const def of catalogDefinitions) {
+      DocumentEventBus.subscribe<{ matterId: string; customOverrides?: Record<string, any>; [key: string]: any }>(
+        def.eventKey,
+        async (payload, context) => {
+          try {
+            if (!payload?.matterId) return;
+            const res = await AutoDraftService.handleCatalogEvent(
+              def.eventKey,
+              payload,
+              context.user,
+              { ipAddress: context.ipAddress, userAgent: context.userAgent }
+            );
+            if (res.errors.length) {
+              console.error(`[AutoDraftService] ${def.eventKey} errors:`, res.errors);
+            }
+            if (res.draftsCreated.length) {
+              console.log(
+                `[AutoDraftService] ${def.eventKey} drafts:`,
+                res.draftsCreated.map((d) => d.draftCode)
+              );
+            }
+          } catch (e: any) {
+            console.error(`[AutoDraftService] ${def.eventKey} exception:`, e);
+          }
+        }
+      );
+    }
   }
 
   /**
@@ -348,7 +399,7 @@ export class AutoDraftService {
 
       // Find template for Document 096
       const template = await this.findTemplate(
-        ['UT-PI-REP-096', 'TPL-PI-096', 'UT-PI-096', '096'],
+        ['CAT-096', 'UT-PI-REP-096', 'TPL-PI-096', 'UT-PI-096', '096'],
         'Representation'
       );
 
@@ -488,7 +539,7 @@ export class AutoDraftService {
       // Document 113: Medical Records Request Letter
       if (payload.requestRecords !== false) {
         const template113 = await this.findTemplate(
-          ['UT-PI-MED-113', 'TPL-PI-113', 'UT-PI-113', '113'],
+          ['CAT-113', 'UT-PI-MED-113', 'TPL-PI-113', 'UT-PI-113', '113'],
           'Records Request'
         );
 
@@ -555,7 +606,7 @@ export class AutoDraftService {
       // Document 112: Medical Authorization Letter
       if (payload.requestAuthorization !== false) {
         const template112 = await this.findTemplate(
-          ['UT-PI-MED-112', 'TPL-PI-112', 'UT-PI-112', '112'],
+          ['CAT-112', 'UT-PI-MED-112', 'TPL-PI-112', 'UT-PI-112', '112'],
           'Authorization'
         );
 
@@ -653,7 +704,7 @@ export class AutoDraftService {
 
       // Find template for Document 116 (Incomplete medical records follow-up)
       const template116 = await this.findTemplate(
-        ['UT-PI-DEF-116', 'TPL-PI-116', 'UT-PI-116', '116'],
+        ['CAT-116', 'UT-PI-DEF-116', 'TPL-PI-116', 'UT-PI-116', '116'],
         'Incomplete'
       );
 
@@ -799,16 +850,16 @@ export class AutoDraftService {
         return result;
       }
 
-      // Find template for Document 140 (Personal Injury Settlement Demand Letter)
+      // Find template for Settlement Demand Package (CAT-130 / CAT-131, backward compatible with UT-PI-DEM-140)
       const template140 = await this.findTemplate(
-        ['UT-PI-DEM-140', 'PI-DOC-005', 'TPL-PI-140', 'UT-PI-140', '140'],
+        ['CAT-130', 'CAT-131', 'UT-PI-DEM-140', 'PI-DOC-005', 'TPL-PI-140', 'UT-PI-140', '130', '140'],
         'Demand'
       );
 
       if (!template140) {
         result.skipped.push({
-          templateCode: '140',
-          reason: 'Template for Personal Injury Settlement Demand Letter (140) is unavailable or has no active version.',
+          templateCode: 'CAT-130',
+          reason: 'Template for Settlement Demand Package (CAT-130 / CAT-131) is unavailable or has no active version.',
         });
         return result;
       }
@@ -950,6 +1001,136 @@ export class AutoDraftService {
           draftCode: draft140.draftCode,
           templateCode: template140.templateCode,
           demandPackageId: payload.demandPackageId,
+        },
+        ipAddress: context.ipAddress,
+        userAgent: context.userAgent,
+      });
+    } catch (err: any) {
+      result.success = false;
+      result.errors.push(err.message || String(err));
+    }
+
+    return result;
+  }
+
+  /**
+   * EVENT: Proposed Lien Payoff Agreement Recorded (CAT-140)
+   * Catalog ID: CAT-140 | Lien payoff confirmation request
+   * Trigger: Proposed payoff agreement recorded
+   * Fields: Lienholder, agreed amount, release terms, payment instructions
+   */
+  static async handleLienPayoffRecorded(
+    payload: LienPayoffPayload,
+    user: AuthenticatedUser,
+    context: { ipAddress?: string; userAgent?: string }
+  ): Promise<AutoDraftTriggerResult> {
+    const result: AutoDraftTriggerResult = {
+      success: true,
+      event: DOCUMENT_EVENT.PI_LIEN_PAYOFF_RECORDED,
+      matterId: payload.matterId,
+      draftsCreated: [],
+      skipped: [],
+      errors: [],
+    };
+
+    try {
+      const matter = await this.verifyPIMatter(payload.matterId, user);
+      if (!matter) {
+        result.skipped.push({ reason: `Matter '${payload.matterId}' not found or access restricted.` });
+        return result;
+      }
+
+      // Find template for CAT-140 (Lien payoff confirmation request)
+      const template140 = await this.findTemplate(
+        ['CAT-140', '140', 'UT-PI-LIEN-140', 'TPL-PI-140-LIEN'],
+        'Lien'
+      );
+
+      if (!template140) {
+        result.skipped.push({
+          templateCode: 'CAT-140',
+          reason: 'Template for Lien payoff confirmation request (CAT-140) is unavailable or has no active version.',
+        });
+        return result;
+      }
+
+      // Idempotency: Prevent duplicate payoff confirmation letter for same lienholder
+      const existingDraft = await prisma.documentDraft.findFirst({
+        where: {
+          matterId: matter.id,
+          templateId: template140.id,
+          title: { contains: payload.lienholderName },
+          status: { in: ['Draft', 'Under Review'] },
+        },
+      });
+
+      if (existingDraft) {
+        result.skipped.push({
+          templateCode: 'CAT-140',
+          reason: `Payoff request draft already exists for lienholder '${payload.lienholderName}'.`,
+        });
+        return result;
+      }
+
+      const agreedFormatted = new Intl.NumberFormat('en-US', { style: 'currency', currency: 'USD' }).format(payload.agreedAmount);
+      const draft = await DraftService.generateDraft(
+        {
+          matterId: matter.id,
+          templateId: template140.id,
+          allowIncomplete: true,
+          title: `Lien Payoff Confirmation Request — ${payload.lienholderName}`,
+          customOverrides: {
+            Lienholder: payload.lienholderName,
+            AgreedAmount: agreedFormatted,
+            PaymentInstructions: payload.paymentInstructions || 'Direct disbursement from firm client trust account upon receipt of executed release.',
+            ReleaseTerms: payload.releaseTerms || 'Full, final, and unconditional release of all claims, statutory liens, and subrogation rights.',
+            ...payload.customOverrides,
+          },
+        },
+        user,
+        context
+      );
+
+      result.draftsCreated.push({
+        id: draft.id,
+        draftCode: draft.draftCode,
+        templateCode: 'CAT-140',
+        templateName: template140.templateName,
+        title: draft.title,
+        missingFieldsCount: (draft as any).missingFieldsCount || 0,
+        filePath: draft.docxStorageKey || '',
+      });
+
+      // Create an Attorney Review Task for the Payoff Confirmation Request
+      await TaskService.createTask(
+        {
+          matterId: matter.id,
+          assignedToUserId: matter.responsibleAttorneyId || user.id,
+          title: `Review Lien Payoff Confirmation: ${payload.lienholderName} (${agreedFormatted})`,
+          description: `Verify agreed settlement terms and payment instructions before sending to ${payload.lienholderName}.`,
+          dueDate: new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString().split('T')[0],
+          priority: 'High',
+          reminderSetting: '1 day prior',
+        },
+        {
+          userId: user.id,
+          userRole: user.role,
+          ipAddress: context.ipAddress,
+          userAgent: context.userAgent,
+        }
+      );
+
+      await createAuditLog({
+        userId: user.id,
+        userRole: user.role,
+        action: 'DOCUMENT_AUTO_DRAFT_TRIGGERED',
+        resourceType: 'DOCUMENT_DRAFT',
+        resourceId: draft.id,
+        details: {
+          event: DOCUMENT_EVENT.PI_LIEN_PAYOFF_RECORDED,
+          templateCode: 'CAT-140',
+          lienholder: payload.lienholderName,
+          agreedAmount: payload.agreedAmount,
         },
         ipAddress: context.ipAddress,
         userAgent: context.userAgent,
@@ -1455,6 +1636,8 @@ export class AutoDraftService {
             templateId: template.id,
             title: draftTitle,
             allowIncomplete: true,
+            initialStatus: hasUnresolved ? 'Under Review' : 'Draft',
+            missingFieldsFlags: hasUnresolved ? missingFieldsFlags : undefined,
             customOverrides,
           },
           user,
@@ -1875,5 +2058,112 @@ export class AutoDraftService {
     }
 
     return null;
+  }
+
+  /**
+   * Universal Catalog Event Dispatcher:
+   * Resolves any catalog trigger (`catalog.<snake_case>`, exact trigger label, or CAT-xxx)
+   * against the target matter's practice area and generates idempotent drafts + review tasks.
+   */
+  static async handleCatalogEvent(
+    eventOrTrigger: string,
+    payload: { matterId: string; customOverrides?: Record<string, any>; [key: string]: any },
+    user: AuthenticatedUser,
+    context: { ipAddress?: string; userAgent?: string } = {}
+  ): Promise<AutoDraftTriggerResult> {
+    const result: AutoDraftTriggerResult = {
+      success: true,
+      event: eventOrTrigger as DocumentEventType,
+      matterId: payload.matterId,
+      draftsCreated: [],
+      skipped: [],
+      errors: [],
+    };
+
+    try {
+      const matter = await MatterService.getMatterByIdOrNumber(payload.matterId, user);
+      const matchingItems = CatalogEventRegistry.findMatchingCatalogItems(
+        eventOrTrigger,
+        matter.practiceAreaId
+      );
+
+      if (matchingItems.length === 0) {
+        result.success = false;
+        result.errors.push(`No catalog automation matched event '${eventOrTrigger}'.`);
+        return result;
+      }
+
+      const customOverrides = payload.customOverrides || {};
+
+      for (const item of matchingItems.slice(0, 10)) {
+        const mutexKey = `${matter.id}::${item.catalogId}`;
+        if (this.inFlightOperations.has(mutexKey)) {
+          const existingPromise = this.inFlightOperations.get(mutexKey)!;
+          const inFlightRes = await existingPromise;
+          result.skipped.push(...inFlightRes.skipped);
+          result.draftsCreated.push(...inFlightRes.draftsCreated);
+          continue;
+        }
+
+        const runPromise = (async (): Promise<AutoDraftTriggerResult> => {
+          const itemResult: AutoDraftTriggerResult = {
+            success: true,
+            event: eventOrTrigger as DocumentEventType,
+            matterId: matter.id,
+            draftsCreated: [],
+            skipped: [],
+            errors: [],
+          };
+
+          try {
+            const triggered = await AutomationCatalogService.triggerAutomation(
+              item.catalogId,
+              matter.id,
+              user,
+              customOverrides,
+              context
+            );
+
+            if (triggered.isDuplicate) {
+              itemResult.skipped.push({
+                templateCode: item.templateCode,
+                reason: `Draft '${triggered.draft.draftCode}' already active for ${item.catalogId}.`,
+              });
+            } else {
+              itemResult.draftsCreated.push({
+                id: triggered.draft.id,
+                draftCode: triggered.draft.draftCode,
+                templateCode: item.templateCode,
+                templateName: item.title,
+                title: triggered.draft.title,
+                missingFieldsCount: triggered.draft.missingFieldsFlags?.length || 0,
+                filePath: triggered.draft.docxStorageKey || '',
+              });
+            }
+          } catch (err: any) {
+            itemResult.success = false;
+            itemResult.errors.push(`${item.catalogId}: ${err?.message || 'Catalog trigger failed'}`);
+          }
+
+          return itemResult;
+        })();
+
+        this.inFlightOperations.set(mutexKey, runPromise);
+        try {
+          const itemRes = await runPromise;
+          result.draftsCreated.push(...itemRes.draftsCreated);
+          result.skipped.push(...itemRes.skipped);
+          result.errors.push(...itemRes.errors);
+          if (!itemRes.success) result.success = false;
+        } finally {
+          this.inFlightOperations.delete(mutexKey);
+        }
+      }
+    } catch (err: any) {
+      result.success = false;
+      result.errors.push(err?.message || 'Failed to dispatch catalog event');
+    }
+
+    return result;
   }
 }
