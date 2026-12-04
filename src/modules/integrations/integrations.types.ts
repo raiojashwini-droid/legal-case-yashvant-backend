@@ -26,9 +26,11 @@ export type IntegrationStatusCode =
 
 export type UnifiedIntegrationUiStatus =
   | 'Not Configured'
+  | 'Configured'
   | 'Authorization Required'
   | 'Connected'
   | 'Syncing'
+  | 'Blocked'
   | 'Error'
   | 'Expired';
 
@@ -47,6 +49,8 @@ export interface IntegrationSummary {
   maskedAccountId: string | null;
   environment: 'production' | 'sandbox' | 'not_set';
   requiresOAuth: boolean;
+  savedConfig?: Record<string, string>;
+  configuredSecrets?: string[];
 }
 
 export interface TestConnectionResult {
@@ -58,5 +62,6 @@ export interface TestConnectionResult {
     testedAt: string;
     verified: boolean;
     errorCode?: string;
+    mode?: string;
   };
 }
