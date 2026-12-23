@@ -280,9 +280,12 @@ async function main() {
     (prisma.client as any).findUnique = async ({ where }: any) => (where.id === 'cli-A' ? clientA : null);
     (prisma.client as any).findFirst = async ({ where }: any) =>
       where.email === 'alice@example.com' ? clientA : null;
+    (prisma.client as any).findMany = async ({ where }: any) => (where.email === 'alice@example.com' ? [clientA] : []);
     (prisma.matter as any).findUnique = async ({ where }: any) =>
       where.id === 'mat-A' ? matterA : where.id === 'mat-B' ? matterB : null;
 
+    // This client exists only in this test, so its password goes to the encrypted file, not to the table.
+    (prisma as any).portalCredential = undefined;
     await ClientPortalService.setClientCredential('cli-A', 'AlicePin#2026', { id: 'user-admin' });
 
     // Empty PIN rejected

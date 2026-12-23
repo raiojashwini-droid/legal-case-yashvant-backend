@@ -2,9 +2,11 @@ export interface MissingFieldFlag {
   placeholderTag: string;
   sourceEntity: string;
   sourceField: string;
-  reason: 'MISSING_DATA' | 'INVALID_FORMAT' | 'NULL_VALUE' | 'SOURCE_DATA_MISMATCH';
+  reason: 'MISSING_DATA' | 'INVALID_FORMAT' | 'NULL_VALUE' | 'SOURCE_DATA_MISMATCH' | 'APPROVED_WORDING_REQUIRED';
   description: string;
   isRequired?: boolean;
+  /** The field in plain words. */
+  label?: string;
   sourceRecordType?: string;
   sourceRecordNavigationUrl?: string;
   suggestedTaskTitle?: string;
@@ -29,7 +31,37 @@ export interface DraftValidationResult {
   resolvedPreview: Record<string, string | number | boolean>;
 }
 
+/**
+ * Where a draft stands for the people reading the screen. `status` stays the stored value.
+ * DRAFT: something required is missing. TECHNICALLY_GENERATED: complete, but no attorney has been asked or has decided.
+ */
+export type DraftReviewState =
+  | 'DRAFT' | 'TECHNICALLY_GENERATED' | 'AWAITING_ATTORNEY_REVIEW' | 'ATTORNEY_APPROVED' | 'REJECTED' | 'NEEDS_CORRECTION'
+  | 'CANDIDATE' | 'REPLACED';
+
+export interface SignatureEvidence {
+  executionMethod: 'WET_INK' | 'DOCUSIGN';
+  signerName: string;
+  signerEmail?: string | null;
+  signedAt: string;
+  envelopeId?: string | null;
+  documentId?: string | null;
+  versionLabel?: string | null;
+  sha256Checksum?: string | null;
+  recordedByUserId: string;
+  recordedByName?: string | null;
+  recordedAt: string;
+  notes?: string | null;
+}
+
 export interface DocumentDraftResponse {
+  reviewState: DraftReviewState;
+  missingDataCount: number;
+  /** Sections still waiting for an attorney's text. */
+  pendingWording: { key: string; label: string }[];
+  submittedForReview: { byName: string | null; at: string; notes: string | null } | null;
+  /** What was typed in for this draft. Only in the single-draft response. */
+  inputs?: Record<string, any>;
   id: string;
   draftCode: string;
   matterId: string;
@@ -51,6 +83,7 @@ export interface DocumentDraftResponse {
   pdfStorageKey: string | null;
   hasPdf: boolean;
   missingFieldsFlags: MissingFieldFlag[];
+  enclosures: DraftEnclosure[];
   generatedByUserId: string;
   generatedByName?: string | null;
   reviewedByUserId: string | null;
@@ -61,6 +94,8 @@ export interface DocumentDraftResponse {
   finalDocumentId: string | null;
   createdAt: string;
   updatedAt: string;
+  transmissionEvidence?: TransmissionEvidence | null;
+  signatureEvidence?: SignatureEvidence | null;
 }
 
 export interface DraftListQuery {
@@ -70,6 +105,17 @@ export interface DraftListQuery {
   clientId?: string;
   status?: string;
   search?: string;
+}
+
+/** A file that goes out with a letter: the version that was chosen, by its checksum. */
+export interface DraftEnclosure {
+  documentId: string;
+  versionId: string;
+  documentCode: string;
+  title: string;
+  fileName: string;
+  fileSizeBytes: number;
+  sha256Checksum: string;
 }
 
 export interface TransmissionEvidence {
@@ -93,6 +139,7 @@ export interface TransmissionEvidence {
   sendStatus: 'SENT' | 'FAILED';
   deliveryStatus: 'PENDING_CONFIRMATION' | 'DELIVERED' | 'UNDELIVERED' | 'BOUNCED';
   notes?: string;
+  enclosures?: DraftEnclosure[];
 }
 
 export interface DraftApprovalResult {

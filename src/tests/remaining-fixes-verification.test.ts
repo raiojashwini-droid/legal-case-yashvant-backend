@@ -231,6 +231,9 @@ async function runTests() {
       StorageService.readFile = async () => tplBuf;
       StorageService.writeFile = async (key: string, buf: Buffer) => ({ storageKey: key, absolutePath: key, fileSizeBytes: buf.length, sha256Checksum: 'sum' });
       (prisma.auditLog as any).create = async () => ({});
+      (prisma as any).$transaction = async (work: any) => (typeof work === 'function' ? work(prisma) : Promise.all(work));
+      (prisma as any).$queryRaw = async () => [];
+      (prisma.documentDraft as any).findMany = async () => storedDrafts;
       (prisma.documentDraft as any).count = async () => storedDrafts.length;
       (prisma.documentDraft as any).findUnique = async ({ where }: any) => storedDrafts.find((d) => d.id === where.id || d.draftCode === where.draftCode) || null;
       (prisma.documentDraft as any).findFirst = async ({ where }: any) => {
@@ -264,6 +267,14 @@ async function runTests() {
         return storedDrafts[idx];
       };
 
+      const origDraftUpdateMany = prisma.documentDraft.updateMany;
+      originals.push(() => { (prisma.documentDraft as any).updateMany = origDraftUpdateMany; });
+      (prisma.documentDraft as any).updateMany = async ({ where, data }: any) => {
+        const row = storedDrafts.find((d) => d.id === where.id && d.status === where.status && d.updatedAt.getTime() === where.updatedAt.getTime());
+        if (row) Object.assign(row, data, { updatedAt: new Date() });
+        return { count: row ? 1 : 0 };
+      };
+
       const staffUser: any = { id: 'att-1', role: 'attorney', email: 't@firm.com', permissions: ['documents:generate', 'documents:view'] };
 
       // Generate for v23 ($60,000)
@@ -287,7 +298,7 @@ async function runTests() {
       MatterService.getMatterByIdOrNumber = async () => mockMatter as any;
       (prisma.documentDraft as any).findUnique = async ({ where }: any) => {
         const found = storedDrafts.find((d) => d.id === where.id);
-        return found ? { ...found, matter: mockMatter, template: { templateCode: 'CAT-143', versions: [{ fieldMappings: [{ placeholderTag: '{{Settlement.NetClientRecoveryFormatted}}', sourceEntity: 'Settlement', sourceField: 'netClientRecoveryFormatted' }] }] } } : null;
+        return found ? { ...found, matter: mockMatter, templateVersion: { fieldMappings: [{ placeholderTag: '{{Settlement.NetClientRecoveryFormatted}}', sourceEntity: 'Settlement', sourceField: 'netClientRecoveryFormatted' }] }, template: { templateCode: 'CAT-143', versions: [{ fieldMappings: [{ placeholderTag: '{{Settlement.NetClientRecoveryFormatted}}', sourceEntity: 'Settlement', sourceField: 'netClientRecoveryFormatted' }] }] } } : null;
       };
       const cmp = await RegenerationService.compareVersions(d23.id, d24First.id, staffUser);
       assert.strictEqual(cmp.changedFields[0].previousValue, '$60,000.00');

@@ -385,6 +385,11 @@ export class PersonalInjuryController {
         ipAddress: req.ip,
         userAgent: req.get('user-agent'),
         lienAllocations,
+        clientApprovalDate: req.body?.clientApprovalDate,
+        clientApprovalEvidence: req.body?.clientApprovalEvidence,
+        signedClosingStatementDocId: req.body?.signedClosingStatementDocId,
+        clientAdvancePayee: req.body?.clientAdvancePayee,
+        otherDeductionsPayee: req.body?.otherDeductionsPayee,
       });
       res.status(201).json({ success: true, data });
     } catch (err) {
@@ -433,6 +438,16 @@ export class PersonalInjuryController {
       const user = (req as any).user;
       const data = await PersonalInjuryService.createVendorAssignment(matterId, req.body, user);
       res.status(201).json({ success: true, data });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async updateVendorAssignment(req: Request, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const { matterId, assignmentId } = req.params;
+      const data = await PersonalInjuryService.updateVendorAssignment(matterId, assignmentId, req.body, (req as any).user);
+      res.json({ success: true, data });
     } catch (err) {
       next(err);
     }

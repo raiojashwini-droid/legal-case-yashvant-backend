@@ -6,6 +6,7 @@ import { createAuditLog } from '../../utils/auditLogger.js';
 import { CreateUserInput, UpdateUserInput, UserQueryInput } from './user.validation.js';
 // ChangePasswordInput and AdminSetPasswordInput used only in controller via validation middleware
 import { SafeUser } from '../auth/auth.types.js';
+import { invalidateAuthUserCache } from '../../utils/authCache.js';
 
 export class UserService {
   /**
@@ -154,16 +155,7 @@ export class UserService {
   ): Promise<SafeUser> {
     const normalizedEmail = input.email.trim().toLowerCase();
 
-    // Check duplicate email
-    const existing = await prisma.user.findUnique({
-      where: { email: normalizedEmail },
-    });
-
-    if (existing) {
-      throw AppError.conflict(`A user account with email '${normalizedEmail}' already exists.`, 'EMAIL_EXISTS');
-    }
-
-    // Verify role exists and prevent unauthorized privilege escalation
+    // Verify role privilege escalation guard before any database/CPU work
     if (input.role === 'super_admin' && creatorContext.userRole !== 'super_admin') {
       throw AppError.forbidden(
         'Privilege Escalation Blocked: Only an active Super Admin can provision another Super Admin account.',
@@ -171,34 +163,56 @@ export class UserService {
       );
     }
 
-    const roleRecord = await prisma.role.findUnique({
-      where: { id: input.role },
-      include: { permissions: { select: { permissionKey: true } } },
-    });
+    // Duplicate-email check, role lookup and bcrypt hashing are independent -> run concurrently
+    const [existing, roleRecord, passwordHash] = await Promise.all([
+      prisma.user.findUnique({
+        where: { email: normalizedEmail },
+      }),
+      prisma.role.findUnique({
+        where: { id: input.role },
+        include: { permissions: { select: { permissionKey: true } } },
+      }),
+      PasswordService.hash(input.password),
+    ]);
+
+    if (existing) {
+      throw AppError.conflict(`A user account with email '${normalizedEmail}' already exists.`, 'EMAIL_EXISTS');
+    }
 
     if (!roleRecord) {
       throw AppError.badRequest(`Role '${input.role}' does not exist in the system.`, 'INVALID_ROLE');
     }
 
-    const passwordHash = await PasswordService.hash(input.password);
-    const userCode = await this.generateUserCode();
     const initials = input.initials || this.deriveInitials(input.name);
 
-    const newUser = await prisma.user.create({
-      data: {
-        userCode,
-        name: input.name.trim(),
-        email: normalizedEmail,
-        passwordHash,
-        phone: input.phone?.trim() || null,
-        role: input.role,
-        title: input.title?.trim() || null,
-        initials,
-        department: input.department?.trim() || null,
-        billingRate: input.billingRate,
-        status: input.status,
-      },
-    });
+    let newUser: any = null;
+    for (let attempt = 1; !newUser; attempt++) {
+      const userCode = await this.generateUserCode();
+      try {
+        newUser = await prisma.user.create({
+          data: {
+            userCode,
+            name: input.name.trim(),
+            email: normalizedEmail,
+            passwordHash,
+            phone: input.phone?.trim() || null,
+            role: input.role,
+            title: input.title?.trim() || null,
+            initials,
+            department: input.department?.trim() || null,
+            billingRate: input.billingRate,
+            status: input.status,
+          },
+        });
+      } catch (err: any) {
+        if (err?.code !== 'P2002') throw err;
+        if (await prisma.user.findUnique({ where: { email: normalizedEmail } })) {
+          throw AppError.conflict(`A user account with email '${normalizedEmail}' already exists.`, 'EMAIL_EXISTS');
+        }
+        // Another account took this user code at the same moment: take the next one.
+        if (attempt >= 5) throw err;
+      }
+    }
 
     const perms = roleRecord.permissions.map((p) => p.permissionKey);
 
@@ -231,41 +245,57 @@ export class UserService {
     input: UpdateUserInput,
     updaterContext: { userId: string; userName: string; userRole: string; ipAddress?: string; userAgent?: string }
   ): Promise<SafeUser> {
-    const user = await prisma.user.findUnique({
-      where: { id },
-    });
+    // Local privilege-escalation guard before any I/O
+    if (input.role === 'super_admin' && updaterContext.userRole !== 'super_admin') {
+      throw AppError.forbidden(
+        'Privilege Escalation Blocked: Only an active Super Admin can promote a user to Super Admin.',
+        'PRIVILEGE_ESCALATION_BLOCKED'
+      );
+    }
+
+    const normalizedEmailInput = input.email !== undefined ? input.email.trim().toLowerCase() : undefined;
+
+    // User fetch, role lookup and duplicate-email lookup are independent -> run concurrently
+    const [user, roleRecord, existingEmailUser] = await Promise.all([
+      prisma.user.findUnique({
+        where: { id },
+        include: {
+          roleRel: {
+            include: { permissions: { select: { permissionKey: true } } },
+          },
+        },
+      }),
+      input.role
+        ? prisma.role.findUnique({
+            where: { id: input.role },
+            include: { permissions: { select: { permissionKey: true } } },
+          })
+        : Promise.resolve(null),
+      normalizedEmailInput
+        ? prisma.user.findUnique({ where: { email: normalizedEmailInput } })
+        : Promise.resolve(null),
+    ]);
 
     if (!user) {
       throw AppError.notFound('User', 'USER_NOT_FOUND');
     }
 
-    // Role change check and privilege escalation guard
+    // Role change check and permission resolution
     let perms: string[] = [];
     if (input.role) {
-      if (input.role === 'super_admin' && updaterContext.userRole !== 'super_admin') {
-        throw AppError.forbidden(
-          'Privilege Escalation Blocked: Only an active Super Admin can promote a user to Super Admin.',
-          'PRIVILEGE_ESCALATION_BLOCKED'
-        );
-      }
-
-      const roleRecord = await prisma.role.findUnique({
-        where: { id: input.role },
-        include: { permissions: { select: { permissionKey: true } } },
-      });
       if (!roleRecord) {
         throw AppError.badRequest(`Role '${input.role}' does not exist.`, 'INVALID_ROLE');
       }
       perms = roleRecord.permissions.map((p) => p.permissionKey);
+    } else if ((user as any).roleRel?.permissions) {
+      perms = (user as any).roleRel.permissions.map((p: any) => p.permissionKey);
     } else {
       perms = await AuthService.getRolePermissions(user.role);
     }
 
-    if (input.email && input.email.trim().toLowerCase() !== user.email.toLowerCase()) {
-      const normalizedEmail = input.email.trim().toLowerCase();
-      const existing = await prisma.user.findUnique({ where: { email: normalizedEmail } });
-      if (existing) {
-        throw AppError.conflict(`Email '${normalizedEmail}' is already in use by another account.`, 'EMAIL_EXISTS');
+    if (normalizedEmailInput && normalizedEmailInput !== user.email.toLowerCase()) {
+      if (existingEmailUser && existingEmailUser.id !== user.id) {
+        throw AppError.conflict(`Email '${normalizedEmailInput}' is already in use by another account.`, 'EMAIL_EXISTS');
       }
     }
 
@@ -288,6 +318,21 @@ export class UserService {
       }
     }
 
+    if (input.role && input.role !== 'super_admin' && user.role === 'super_admin' && user.status === 'Active') {
+      const activeAdminCount = await prisma.user.count({ where: { role: 'super_admin', status: 'Active' } });
+      if (activeAdminCount <= 1) {
+        throw AppError.badRequest(
+          'Cannot change the role of the last active Super Admin. At least one active administrator must remain.',
+          'LAST_ADMIN_DEMOTION_BLOCKED'
+        );
+      }
+    }
+
+    const shouldRevokeSessions =
+      (input.role !== undefined && input.role !== user.role) ||
+      (input.email !== undefined && input.email.trim().toLowerCase() !== user.email) ||
+      (input.status !== undefined && input.status !== user.status && input.status === 'Inactive');
+
     const updatedUser = await prisma.user.update({
       where: { id },
       data: {
@@ -300,8 +345,11 @@ export class UserService {
         ...(input.department !== undefined ? { department: input.department } : {}),
         ...(rateVal !== undefined ? { billingRate: rateVal } : {}),
         ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(shouldRevokeSessions ? { tokenVersion: { increment: 1 } } : {}),
       },
     });
+    // Role/status changes must be reflected immediately for any cached auth snapshot of this user
+    invalidateAuthUserCache(id);
 
     await createAuditLog({
       userId: updaterContext.userId,
@@ -355,12 +403,15 @@ export class UserService {
       }
     }
 
-    const updatedUser = await prisma.user.update({
-      where: { id },
-      data: { status },
-    });
-
-    const perms = await AuthService.getRolePermissions(updatedUser.role);
+    const [updatedUser, perms] = await Promise.all([
+      prisma.user.update({
+        where: { id },
+        data: { status },
+      }),
+      AuthService.getRolePermissions(user.role),
+    ]);
+    // Deactivation/activation must be enforced on the next request without waiting on cache TTL
+    invalidateAuthUserCache(id);
 
     await createAuditLog({
       userId: updaterContext.userId,
@@ -403,15 +454,16 @@ export class UserService {
     if (!strength.valid) throw AppError.badRequest(strength.reason!, 'WEAK_PASSWORD');
 
     const newHash = await PasswordService.hash(newPassword);
-    await prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: userId },
-        data: {
-          passwordHash: newHash,
-          tokenVersion: { increment: 1 },
-        },
-      });
+    // Single atomic UPDATE (no interactive transaction round trips)
+    await prisma.user.update({
+      where: { id: userId },
+      data: {
+        passwordHash: newHash,
+        tokenVersion: { increment: 1 },
+      },
     });
+    // tokenVersion changed -> invalidate immediately so old sessions are rejected without cache TTL wait
+    invalidateAuthUserCache(userId);
 
     await createAuditLog({
       userId,
@@ -447,15 +499,14 @@ export class UserService {
     if (!strength.valid) throw AppError.badRequest(strength.reason!, 'WEAK_PASSWORD');
 
     const newHash = await PasswordService.hash(newPassword);
-    await prisma.$transaction(async (tx) => {
-      await tx.user.update({
-        where: { id: targetUserId },
-        data: {
-          passwordHash: newHash,
-          tokenVersion: { increment: 1 },
-        },
-      });
+    await prisma.user.update({
+      where: { id: targetUserId },
+      data: {
+        passwordHash: newHash,
+        tokenVersion: { increment: 1 },
+      },
     });
+    invalidateAuthUserCache(targetUserId);
 
     const admin = await prisma.user.findUnique({ where: { id: adminId }, select: { name: true, userCode: true } });
 
@@ -536,6 +587,8 @@ export class UserService {
         });
       }
     });
+    // Role permissions affect every user holding this role -> clear all cached auth snapshots
+    invalidateAuthUserCache();
 
     await createAuditLog({
       userId: adminContext.userId,

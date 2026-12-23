@@ -3,169 +3,103 @@
  * Criminal Defense Practice Module Service
  */
 
-import { prisma } from '../../config/database.js';
-import { AppError } from '../../errors/AppError.js';
-import { createAuditLog } from '../../utils/auditLogger.js';
 import { AuthenticatedUser } from '../auth/auth.types.js';
 import { DocumentEventBus } from '../documents/events/event-bus.js';
+import { CaseStore, date, EntryStore, int, invalidField, longText, money, REQUIRED, text } from '../practice-areas/practice-records.js';
+
+export const criminalCases = new CaseStore({
+  model: 'criminalCase',
+  resource: 'CRIMINAL_CASE',
+  label: 'criminal case',
+  fields: {
+    defendantName: text(200, REQUIRED),
+    // The columns default to "Released on Bail" and "Arraignment Scheduled": facts someone has to state.
+    custodyStatus: text(50, REQUIRED),
+    status: text(50, REQUIRED),
+    courtJurisdiction: text(150),
+    caseDocketNumber: text(100),
+    presidingJudge: text(150),
+    prosecutingAgency: text(150),
+    bailAmount: money(),
+    arraignmentDate: date(),
+    preliminaryHearingDate: date(),
+    trialDate: date(),
+    notes: longText(),
+  },
+  include: { charges: { orderBy: { countNumber: 'asc' } } },
+  auditDetails: (c) => ({ status: c.status }),
+});
+
+export const charges = new EntryStore(criminalCases, {
+  model: 'criminalCharge',
+  resource: 'CRIMINAL_CHARGE',
+  label: 'Charge',
+  parentKey: 'criminalCaseId',
+  fields: {
+    countNumber: int(REQUIRED),
+    statuteCode: text(100, REQUIRED),
+    chargeTitle: text(255, REQUIRED),
+    severityClass: text(50, REQUIRED),
+    plea: text(50),
+    disposition: text(100),
+  },
+  orderBy: { countNumber: 'asc' },
+  auditDetails: (c) => ({ title: c.chargeTitle, statute: c.statuteCode }),
+});
+
+/** Every offer from the prosecution, when the client was told, and what the client decided. */
+export const pleaOffers = new EntryStore(criminalCases, {
+  model: 'criminalPleaOffer',
+  resource: 'PLEA_OFFER',
+  label: 'Plea offer',
+  parentKey: 'criminalCaseId',
+  fields: {
+    offerDate: date(REQUIRED),
+    offeredBy: text(150),
+    chargesCovered: longText(),
+    offerTerms: longText(REQUIRED),
+    sentenceRecommendation: longText(),
+    expiresOn: date(),
+    conveyedToClientOn: date(),
+    clientDecision: text(50, { oneOf: ['Accepted', 'Rejected', 'Countered', 'Undecided'] }),
+    clientDecisionOn: date(),
+    status: text(50, { hasDefault: true, oneOf: ['Open', 'Accepted', 'Rejected', 'Countered', 'Expired', 'Withdrawn'] }),
+    notes: longText(),
+  },
+  orderBy: { offerDate: 'desc' },
+  check: (o) => {
+    for (const field of ['expiresOn', 'conveyedToClientOn', 'clientDecisionOn']) {
+      if (o[field] && o.offerDate && o[field] < o.offerDate) throw invalidField(field, 'cannot be before the date of the offer');
+    }
+    const decided = o.clientDecision && o.clientDecision !== 'Undecided';
+    // The client decides on an offer, so the client has to have been told about it first.
+    if ((decided || o.status === 'Accepted') && !o.conveyedToClientOn) {
+      throw invalidField('conveyedToClientOn', "is needed before the client's decision is recorded");
+    }
+    if (o.status === 'Accepted' && o.clientDecision !== 'Accepted') {
+      throw invalidField('clientDecision', 'must be "Accepted" for an accepted offer');
+    }
+  },
+  auditDetails: (o) => ({ offerDate: o.offerDate, status: o.status, clientDecision: o.clientDecision }),
+});
 
 export class CriminalService {
-  static async getCriminalCase(matterId: string) {
-    if (!matterId) throw AppError.badRequest('Matter ID is required');
-
-    let crimCase = await prisma.criminalCase.findUnique({
-      where: { matterId },
-      include: {
-        matter: {
-          select: {
-            id: true,
-            title: true,
-            matterNumber: true,
-            status: true,
-            client: { select: { id: true, name: true, clientNumber: true } },
-          },
-        },
-        charges: { orderBy: { countNumber: 'asc' } },
-      },
-    });
-
-    if (!crimCase) {
-      const matter = await prisma.matter.findUnique({ where: { id: matterId } });
-      if (!matter) throw AppError.notFound('Matter not found');
-
-      try {
-        crimCase = await prisma.criminalCase.create({
-          data: {
-            matterId,
-            defendantName: matter.title || 'Defendant',
-            courtJurisdiction: 'State of Utah, Third District Court',
-            custodyStatus: 'Released on Bail',
-            status: 'Arraignment Scheduled',
-          },
-          include: {
-            matter: {
-              select: {
-                id: true,
-                title: true,
-                matterNumber: true,
-                status: true,
-                client: { select: { id: true, name: true, clientNumber: true } },
-              },
-            },
-            charges: true,
-          },
-        });
-      } catch (err: any) {
-        // Two concurrent GETs for the same matter can both miss the row and both try to create it.
-        // The loser hits the unique matterId constraint (P2002): read the row the winner created.
-        if (err?.code !== 'P2002') throw err;
-        crimCase = await prisma.criminalCase.findUnique({
-          where: { matterId },
-          include: {
-            matter: {
-              select: {
-                id: true,
-                title: true,
-                matterNumber: true,
-                status: true,
-                client: { select: { id: true, name: true, clientNumber: true } },
-              },
-            },
-            charges: { orderBy: { countNumber: 'asc' } },
-          },
-        });
-        if (!crimCase) throw err;
-      }
-    }
-
-    return crimCase;
+  /** Saved details, or null when none have been saved. */
+  static getCriminalCase(matterId: string) {
+    return criminalCases.get(matterId);
   }
 
   static async saveCriminalCase(matterId: string, data: any, currentUser: AuthenticatedUser) {
-    if (!matterId) throw AppError.badRequest('Matter ID is required');
-
-    const updated = await prisma.criminalCase.upsert({
-      where: { matterId },
-      update: {
-        defendantName: data.defendantName,
-        courtJurisdiction: data.courtJurisdiction,
-        caseDocketNumber: data.caseDocketNumber,
-        presidingJudge: data.presidingJudge,
-        prosecutingAgency: data.prosecutingAgency,
-        bailAmount: data.bailAmount !== undefined ? Number(data.bailAmount) : undefined,
-        custodyStatus: data.custodyStatus,
-        arraignmentDate: data.arraignmentDate ? new Date(data.arraignmentDate) : undefined,
-        preliminaryHearingDate: data.preliminaryHearingDate ? new Date(data.preliminaryHearingDate) : undefined,
-        trialDate: data.trialDate ? new Date(data.trialDate) : undefined,
-        status: data.status,
-        notes: data.notes,
-      },
-      create: {
-        matterId,
-        defendantName: data.defendantName || 'Defendant',
-        courtJurisdiction: data.courtJurisdiction || 'State of Utah, Third District Court',
-        caseDocketNumber: data.caseDocketNumber,
-        presidingJudge: data.presidingJudge,
-        prosecutingAgency: data.prosecutingAgency,
-        bailAmount: Number(data.bailAmount) || 0,
-        custodyStatus: data.custodyStatus || 'Released on Bail',
-        arraignmentDate: data.arraignmentDate ? new Date(data.arraignmentDate) : undefined,
-        preliminaryHearingDate: data.preliminaryHearingDate ? new Date(data.preliminaryHearingDate) : undefined,
-        trialDate: data.trialDate ? new Date(data.trialDate) : undefined,
-        status: data.status || 'Arraignment Scheduled',
-        notes: data.notes,
-      },
-    });
-
-    await createAuditLog({
-      userId: currentUser.id,
-      userRole: currentUser.role,
-      action: 'CRIMINAL_CASE_UPDATED',
-      resourceType: 'CRIMINAL_CASE',
-      resourceId: updated.id,
-      details: { matterId, status: updated.status },
-    });
-
-    DocumentEventBus.emitAsync('catalog.criminal_matter_opened', { matterId }, { user: currentUser });
-
-    return updated;
+    const saved = await criminalCases.save(matterId, data, currentUser);
+    DocumentEventBus.emitAsync('catalog.criminal_matter_opened', { matterId: saved.matterId }, { user: currentUser });
+    return saved;
   }
 
-  static async getCharges(matterId: string) {
-    const crimCase = await this.getCriminalCase(matterId);
-    return prisma.criminalCharge.findMany({
-      where: { criminalCaseId: crimCase.id },
-      orderBy: { countNumber: 'asc' },
-    });
+  static getCharges(matterId: string) {
+    return charges.list(matterId);
   }
 
-  static async createCharge(matterId: string, data: any, currentUser: AuthenticatedUser) {
-    if (!data || !data.statuteCode || !data.chargeTitle || !data.severityClass) {
-      throw AppError.badRequest('Statute code, charge title, and severity class are required');
-    }
-    const crimCase = await this.getCriminalCase(matterId);
-
-    const charge = await prisma.criminalCharge.create({
-      data: {
-        criminalCaseId: crimCase.id,
-        countNumber: Number(data.countNumber) || 1,
-        statuteCode: data.statuteCode,
-        chargeTitle: data.chargeTitle,
-        severityClass: data.severityClass,
-        plea: data.plea || 'Not Guilty',
-        disposition: data.disposition || null,
-      },
-    });
-
-    await createAuditLog({
-      userId: currentUser.id,
-      userRole: currentUser.role,
-      action: 'CRIMINAL_CHARGE_CREATED',
-      resourceType: 'CRIMINAL_CHARGE',
-      resourceId: charge.id,
-      details: { title: charge.chargeTitle, statute: charge.statuteCode },
-    });
-
-    return charge;
+  static createCharge(matterId: string, data: any, currentUser: AuthenticatedUser) {
+    return charges.create(matterId, data, currentUser);
   }
 }

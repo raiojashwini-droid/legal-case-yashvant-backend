@@ -9,6 +9,18 @@ import { AuthenticatedUser } from '../../auth/auth.types.js';
 import { AutoDraftService } from '../events/auto-draft.service.js';
 import { MatterService } from '../../matters/matter.service.js';
 import { createAuditLog } from '../../../utils/auditLogger.js';
+import {
+  CATALOG_CONTENT_VERSION,
+  FirmText,
+  catalogFieldMappings,
+  catalogRequirements,
+  catalogTemplateText,
+  CATALOG_MADE,
+  requiredWording,
+  sectionsOf,
+  specOf,
+} from './catalog-content.js';
+import { TemplateWordingService } from './wording.service.js';
 
 export interface CatalogAutomationItem {
   catalogId: string;
@@ -76,8 +88,17 @@ export class AutomationCatalogService {
     throw AppError.internal('300-document automation catalog dataset not found.', 'CATALOG_DATA_MISSING');
   }
 
+  static findItem(idOrCode: string): CatalogAutomationItem {
+    const wanted = idOrCode.trim().toUpperCase();
+    const item = this.loadCatalog().items.find(
+      (i) => i.catalogId.toUpperCase() === wanted || i.templateCode.toUpperCase() === wanted || String(i.number) === wanted
+    );
+    if (!item) throw AppError.notFound(`Catalog automation '${idOrCode}'`, 'AUTOMATION_NOT_FOUND');
+    return item;
+  }
+
   /**
-   * Infers structured field mappings from a catalog item's comma-separated fields description.
+   * The fields a catalog document prints and which of them it cannot be released without.
    */
   static inferFieldMappings(item: CatalogAutomationItem): Array<{
     placeholderTag: string;
@@ -86,227 +107,11 @@ export class AutomationCatalogService {
     isRequired: boolean;
     formattingRule: string;
   }> {
-    const mappings: Array<{
-      placeholderTag: string;
-      sourceEntity: string;
-      sourceField: string;
-      isRequired: boolean;
-      formattingRule: string;
-    }> = [
-      { placeholderTag: '{{Client.Name}}', sourceEntity: 'Client', sourceField: 'name', isRequired: true, formattingRule: 'NONE' },
-      { placeholderTag: '{{Matter.MatterNumber}}', sourceEntity: 'Matter', sourceField: 'matterNumber', isRequired: true, formattingRule: 'NONE' },
-      { placeholderTag: '{{Matter.Title}}', sourceEntity: 'Matter', sourceField: 'title', isRequired: true, formattingRule: 'NONE' },
-      { placeholderTag: '{{Attorney.Name}}', sourceEntity: 'ResponsibleAttorney', sourceField: 'name', isRequired: true, formattingRule: 'NONE' },
-    ];
-
-    const seen = new Set(mappings.map((m) => m.placeholderTag.toLowerCase()));
-    const rawTokens = (item.fields || '')
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-
-    const addMapping = (
-      placeholderTag: string,
-      sourceEntity: string,
-      sourceField: string,
-      isRequired = false,
-      formattingRule = 'NONE'
-    ) => {
-      if (!seen.has(placeholderTag.toLowerCase())) {
-        seen.add(placeholderTag.toLowerCase());
-        mappings.push({ placeholderTag, sourceEntity, sourceField, isRequired, formattingRule });
-      }
-    };
-
-    for (const token of rawTokens) {
-      const lower = token.toLowerCase();
-      if (lower.includes('court') || lower.includes('caption') || lower.includes('venue')) {
-        addMapping('{{Court.Name}}', 'Court', 'name', false);
-      }
-      if (lower.includes('docket') || lower.includes('case number')) {
-        addMapping('{{Matter.CaseDocketNumber}}', 'Matter', 'caseDocketNumber', false);
-      }
-      if (lower.includes('judge')) {
-        addMapping('{{Court.Judge}}', 'Court', 'judge', false);
-      }
-      const isLor096 = item.catalogId === 'CAT-096';
-      if (lower.includes('insured') || lower.includes('policyholder')) {
-        addMapping('{{Insurance.InsuredName}}', 'Insurance', 'insuredName', isLor096);
-      }
-      if (lower.includes('adjuster')) {
-        addMapping('{{Insurance.AdjusterName}}', 'Insurance', 'adjusterName', isLor096);
-      }
-      if (lower.includes('carrier') || lower.includes('insurer') || lower.includes('policy')) {
-        addMapping('{{Insurance.CarrierName}}', 'Insurance', 'insuranceCompany', isLor096);
-      }
-      if (lower.includes('claim')) {
-        addMapping('{{Insurance.ClaimNumber}}', 'Insurance', 'claimNumber', isLor096);
-      }
-      if (lower.includes('provider') || lower.includes('medical')) {
-        addMapping('{{MedicalProvider.Name}}', 'MedicalProvider', 'name', false);
-      }
-      if (lower.includes('incident') || lower.includes('accident')) {
-        addMapping('{{Incident.AccidentDate}}', 'Incident', 'accidentDate', isLor096, 'DATE_LONG');
-      }
-      if (lower.includes('demand') || lower.includes('settlement')) {
-        addMapping('{{Demand.DemandedAmount}}', 'Demand', 'demandedAmount', false, 'CURRENCY_USD');
-      }
-      if (lower.includes('date') || lower.includes('deadline')) {
-        addMapping('{{CurrentDate.Long}}', 'CurrentDate', 'long', false);
-      }
-      if (lower.includes('trust') || lower.includes('retainer') || lower.includes('deposit') || lower.includes('availability')) {
-        addMapping('{{TrustLedger.LedgerCode}}', 'TrustLedger', 'ledgerCode', false);
-        addMapping('{{TrustLedger.BalanceFormatted}}', 'TrustLedger', 'balanceFormatted', false);
-      }
-      if (lower.includes('payor')) {
-        addMapping('{{TrustLedger.PayorName}}', 'TrustLedger', 'payorName', false);
-      }
-      if (lower.includes('decedent')) {
-        addMapping('{{Probate.DecedentName}}', 'Probate', 'decedentName', false);
-      }
-      if (lower.includes('estate') || lower.includes('personal rep') || lower.includes('probate')) {
-        addMapping('{{Probate.PersonalRepName}}', 'Probate', 'personalRepName', false);
-        addMapping('{{Probate.CountyJurisdiction}}', 'Probate', 'countyJurisdiction', false);
-      }
-      if (lower.includes('custody') || lower.includes('visitation') || lower.includes('parenting')) {
-        addMapping('{{FamilyLaw.CustodyArrangement}}', 'FamilyLaw', 'custodyArrangement', false);
-      }
-      if (lower.includes('support') || lower.includes('alimony')) {
-        addMapping('{{FamilyLaw.MonthlyChildSupport}}', 'FamilyLaw', 'monthlyChildSupport', false);
-      }
-      if (lower.includes('defendant') || lower.includes('charge') || lower.includes('offense')) {
-        addMapping('{{Criminal.DefendantName}}', 'Criminal', 'defendantName', false);
-        addMapping('{{Criminal.CourtJurisdiction}}', 'Criminal', 'courtJurisdiction', false);
-      }
-      if (lower.includes('bail') || lower.includes('arraignment')) {
-        addMapping('{{Criminal.BailAmount}}', 'Criminal', 'bailAmount', false);
-      }
-      if (lower.includes('appeal') || lower.includes('appellate')) {
-        addMapping('{{Appeals.AppellateCourt}}', 'Appeals', 'appellateCourt', false);
-        addMapping('{{Appeals.AppellateDocketNumber}}', 'Appeals', 'appellateDocketNumber', false);
-      }
-      if (lower.includes('tenant') || lower.includes('lease') || lower.includes('landlord') || lower.includes('evict') || lower.includes('rent')) {
-        addMapping('{{Evictions.TenantName}}', 'Evictions', 'tenantName', false);
-        addMapping('{{Evictions.PropertyAddress}}', 'Evictions', 'propertyAddress', false);
-      }
-      if (lower.includes('chapter') || lower.includes('bankrupt') || lower.includes('trustee')) {
-        addMapping('{{Bankruptcy.Chapter}}', 'Bankruptcy', 'chapter', false);
-        addMapping('{{Bankruptcy.CaseNumber}}', 'Bankruptcy', 'caseNumber', false);
-      }
-      if (lower.includes('visa') || lower.includes('uscis') || lower.includes('beneficiary') || lower.includes('alien')) {
-        addMapping('{{Immigration.VisaCategory}}', 'Immigration', 'visaCategory', false);
-        addMapping('{{Immigration.BeneficiaryName}}', 'Immigration', 'beneficiaryName', false);
-      }
-    }
-
-    if (item.catalogId === 'CAT-143' || item.catalogId === 'CAT-144' || item.catalogId === 'CAT-150') {
-      addMapping('{{Settlement.GrossRecoveryFormatted}}', 'Settlement', 'grossRecoveryFormatted', true, 'CURRENCY_USD');
-      addMapping('{{Settlement.AttorneyFeeFormatted}}', 'Settlement', 'attorneyFeeFormatted', true, 'CURRENCY_USD');
-      addMapping('{{Settlement.TotalExpensesFormatted}}', 'Settlement', 'totalExpensesFormatted', true, 'CURRENCY_USD');
-      addMapping('{{Settlement.TotalLiensFormatted}}', 'Settlement', 'totalLiensFormatted', true, 'CURRENCY_USD');
-      addMapping('{{Settlement.NetClientRecoveryFormatted}}', 'Settlement', 'netClientRecoveryFormatted', true, 'CURRENCY_USD');
-    }
-
-    if (item.catalogId === 'CAT-144') {
-      addMapping('{{TrustLedger.PayorName}}', 'TrustLedger', 'payorName', true);
-      addMapping('{{TrustLedger.LedgerCode}}', 'TrustLedger', 'ledgerCode', true);
-      addMapping('{{TrustLedger.DepositAmountFormatted}}', 'TrustLedger', 'depositAmountFormatted', true, 'CURRENCY_USD');
-      addMapping('{{TrustLedger.BalanceFormatted}}', 'TrustLedger', 'balanceFormatted', true, 'CURRENCY_USD');
-      addMapping('{{TrustLedger.AvailabilityStatus}}', 'TrustLedger', 'availabilityStatus', true);
-    }
-
-    return mappings;
+    return catalogFieldMappings(item);
   }
 
-  private static getPracticeAreaDocumentBlock(item: CatalogAutomationItem): string[] {
-    if (item.category === 'Engagement') {
-      return [
-        'REPRESENTATION & FEE ENGAGEMENT PARTICULARS:',
-        'Matter Scope: {{Matter.Description}}',
-        'Billing Type: {{Matter.BillingType}} | Open Date: {{Matter.OpenDate}}',
-        '{{#isContingency}}Fee Basis: Contingency Representation ({{Matter.ContingencyPercentage}}% per signed agreement){{/isContingency}}',
-        '{{#isHourly}}Fee Basis: Hourly Billing Rate (\${{Matter.HourlyRate}}/hr) | IOLTA Trust Ledger: {{TrustLedger.LedgerCode}} (Balance: {{TrustLedger.BalanceFormatted}}){{/isHourly}}',
-        '{{#isFlatFee}}Fee Basis: Flat Fee Arrangement (\${{Matter.FlatFeeAmount}}){{/isFlatFee}}',
-      ];
-    }
-
-    const blocksByPracticeArea: Record<string, string[]> = {
-      'pa-pi': [
-        'INCIDENT, COVERAGE & TREATMENT DETAILS:',
-        'Incident Date: {{Incident.AccidentDate}} | Type: {{Incident.AccidentType}} | Location: {{Incident.IncidentLocation}}',
-        'Insurer / Carrier: {{Insurance.CarrierName}} | Named Insured: {{Insurance.InsuredName}} | Claim No.: {{Insurance.ClaimNumber}} | Policy No.: {{Insurance.PolicyNumber}}',
-        'Adjuster: {{Insurance.AdjusterName}} | Phone: {{Insurance.AdjusterPhone}}',
-        '{{#hasProviders}}TREATING MEDICAL PROVIDERS:',
-        '{{#providers}}- {{providerName}} ({{facilityAddress}}){{/providers}}{{/hasProviders}}',
-        '{{#hasLiens}}SUBROGATION & HEALTHCARE LIENS:',
-        '{{#liens}}- {{lienholderName}} ({{status}}): Asserted {{assertedAmount}}{{/liens}}{{/hasLiens}}',
-      ],
-      'pa-bk': [
-        'BANKRUPTCY PETITION & ESTATE DETAILS:',
-        'Chapter: {{Bankruptcy.Chapter}} | District: {{Bankruptcy.CourtDistrict}} ({{Bankruptcy.CourtDivision}}) | Case No.: {{Bankruptcy.CaseNumber}}',
-        'Assigned Judge: {{Bankruptcy.AssignedJudge}} | Trustee: {{Bankruptcy.TrusteeName}} | 341 Meeting: {{Bankruptcy.Meeting341Date}}',
-        '{{#hasCreditors}}SCHEDULED CREDITORS:',
-        '{{#creditors}}- {{creditorName}} ({{claimType}}): \${{claimAmount}}{{/creditors}}{{/hasCreditors}}',
-      ],
-      'pa-imm': [
-        'IMMIGRATION FILING & PETITIONER DETAILS:',
-        'Visa Category: {{Immigration.VisaCategory}} | Beneficiary: {{Immigration.BeneficiaryName}} | Country: {{Immigration.CountryOfCitizenship}}',
-        'A-Number: {{Immigration.AlienRegistrationNum}} | USCIS Account: {{Immigration.UsCISOnlineAccountNum}} | I-94: {{Immigration.I94Number}} | Priority Date: {{Immigration.PriorityDate}}',
-        '{{#hasParties}}LINKED CASE PARTICIPANTS:',
-        '{{#parties}}- {{name}} ({{relationshipRole}}){{/parties}}{{/hasParties}}',
-      ],
-      'pa-civ': [
-        'CIVIL LITIGATION COURT CAPTION & DOCKET:',
-        'Court: {{Litigation.CourtName}} | Docket No.: {{Litigation.CaseDocketNumber}} | Presiding Judge: {{Litigation.PresidingJudge}}',
-        'Litigation Stage: {{Litigation.LitigationStage}} | Filing Date: {{Litigation.FilingDate}} | Discovery Cutoff: {{Litigation.DiscoveryCutoffDate}} | Trial Date: {{Litigation.TrialDate}}',
-        '{{#hasHearings}}SCHEDULED HEARINGS & APPEARANCES:',
-        '{{#hearings}}- {{hearingType}} ({{hearingDate}}) — {{status}}{{/hearings}}{{/hasHearings}}',
-      ],
-      'pa-prob': [
-        'ESTATE & PROBATE ADMINISTRATION DETAILS:',
-        'Decedent: {{Probate.DecedentName}} | Date of Death: {{Probate.DateOfDeath}} | Probate Type: {{Probate.ProbateType}}',
-        'County Jurisdiction: {{Probate.CountyJurisdiction}} | Case No.: {{Probate.CourtCaseNumber}} | Personal Representative: {{Probate.PersonalRepName}} | Inventory Value: {{Probate.InventoryValue}}',
-        '{{#hasBeneficiaries}}HEIRS & BENEFICIARIES:',
-        '{{#beneficiaries}}- {{name}} ({{relationship}}){{/beneficiaries}}{{/hasBeneficiaries}}',
-      ],
-      'pa-fam': [
-        'DOMESTIC RELATIONS & FAMILY LAW PARTICULARS:',
-        'Proceeding Type: {{FamilyLaw.CaseType}} | Court Docket No.: {{FamilyLaw.CourtDocketNumber}}',
-        'Marriage Date: {{FamilyLaw.MarriageDate}} | Separation Date: {{FamilyLaw.SeparationDate}} | Custody Arrangement: {{FamilyLaw.CustodyArrangement}}',
-        'Monthly Child Support: {{FamilyLaw.MonthlyChildSupport}} | Monthly Spousal Support / Alimony: {{FamilyLaw.MonthlyAlimony}}',
-      ],
-      'pa-crim': [
-        'CRIMINAL DEFENSE DOCKET & CUSTODY DETAILS:',
-        'Defendant: {{Criminal.DefendantName}} | Court: {{Criminal.CourtJurisdiction}} | Docket No.: {{Criminal.CaseDocketNumber}}',
-        'Presiding Judge: {{Criminal.PresidingJudge}} | Prosecuting Agency: {{Criminal.ProsecutingAgency}}',
-        'Custody Status: {{Criminal.CustodyStatus}} | Bail / Bond: {{Criminal.BailAmount}} | Arraignment Date: {{Criminal.ArraignmentDate}}',
-        '{{#hasCharges}}COUNT SUMMARY:',
-        '{{#charges}}- Count {{countNumber}}: {{chargeTitle}} ({{statuteCode}} — {{severityClass}}){{/charges}}{{/hasCharges}}',
-      ],
-      'pa-app': [
-        'APPELLATE COURT & RECORD DETAILS:',
-        'Appellate Court: {{Appeals.AppellateCourt}} | Appellate Docket No.: {{Appeals.AppellateDocketNumber}}',
-        'Lower Tribunal: {{Appeals.LowerCourtName}} | Lower Court Docket No.: {{Appeals.LowerCourtDocketNumber}}',
-        'Notice of Appeal Date: {{Appeals.NoticeOfAppealDate}} | Opening Brief Deadline: {{Appeals.OpeningBriefDeadline}}',
-      ],
-      'pa-evict': [
-        'LANDLORD-TENANT & PREMISES PARTICULARS:',
-        'Property Address: {{Evictions.PropertyAddress}} (Unit: {{Evictions.UnitNumber}})',
-        'Landlord / Owner: {{Evictions.LandlordName}} | Tenant / Occupant: {{Evictions.TenantName}}',
-        'Monthly Rent: {{Evictions.MonthlyRent}} | Outstanding Arrears: {{Evictions.OutstandingBalance}} | Notice: {{Evictions.NoticeType}} (Served: {{Evictions.NoticeServedDate}})',
-      ],
-    };
-
-    return blocksByPracticeArea[item.practiceAreaId] || [
-      'COURT & MATTER SUMMARY:',
-      'Court: {{Court.Name}} | Docket No.: {{Court.CaseDocketNumber}} | Judge: {{Court.Judge}}',
-      'Matter Scope: {{Matter.Description}}',
-    ];
-  }
-
-  static buildCatalogTemplateDocx(item: CatalogAutomationItem): Buffer {
-    this.inferFieldMappings(item);
-
+  /** firmText: approved text for the sections that are the same in every matter, by section key. */
+  static buildCatalogTemplateDocx(item: CatalogAutomationItem, firmText: FirmText = {}): Buffer {
     if (item.catalogId === 'CAT-143') {
       const cat143Lines = [
         'HEUGLY & BLUDWORTH, ATTORNEYS AT LAW — PERSONAL INJURY',
@@ -362,7 +167,7 @@ export class AutomationCatalogService {
         '',
         'II. DEPOSIT RECEIPT, PAYOR & FUND AVAILABILITY:',
         'Payor / Remitting Source: {{TrustLedger.PayorName}}',
-        'Deposit Reference: {{TrustLedger.SourceReference}} | Audit Date: {{TrustLedger.LastAuditDate}}',
+        'Deposit Reference: {{TrustLedger.SourceReference}} | Last Reconciled: {{TrustLedger.LastAuditDate}}',
         'Settlement Deposit Received: {{TrustLedger.DepositAmountFormatted}} | Current Sub-Ledger Balance: {{TrustLedger.BalanceFormatted}}',
         'Funds Availability Status: {{TrustLedger.AvailabilityStatus}}',
         '',
@@ -392,63 +197,9 @@ export class AutomationCatalogService {
       return DraftEngine.buildDocxFromText(item.title, cat144Lines.join('\n'));
     }
 
-    if (item.catalogId === 'CAT-150') {
-      const cat150Lines = [
-        'HEUGLY & BLUDWORTH, ATTORNEYS AT LAW — PERSONAL INJURY',
-        'PI CLOSING LETTER AND FINAL RECOVERY SUMMARY (CAT-150)',
-        '',
-        'Date: {{CurrentDate.Long}}',
-        'Client: {{Client.Name}}',
-        'Matter: {{Matter.Title}} ({{Matter.MatterNumber}})',
-        'Responsible Counsel: {{Attorney.Name}}',
-        '',
-        'Dear {{Client.Name}},',
-        '',
-        'We are pleased to provide this final closing letter and recovery summary for your personal injury matter ({{Matter.MatterNumber}}).',
-        '',
-        'FINAL RECOVERY & DISBURSEMENT SUMMARY (Version {{Settlement.VersionNumber}}):',
-        '- Gross Settlement Recovery: {{Settlement.GrossRecoveryFormatted}}',
-        '- Attorney Fee ({{Settlement.FeePercentageDisplay}}): {{Settlement.AttorneyFeeFormatted}}',
-        '- Total Posted Case Expenses: {{Settlement.TotalExpensesFormatted}}',
-        '- Approved Medical Liens & Payoffs: {{Settlement.TotalLiensFormatted}}',
-        '- Net Recovery to Client: {{Settlement.NetClientRecoveryFormatted}}',
-        '',
-        'RECORDS & FILE RETENTION:',
-        'All final medical records, lien releases, and closing disbursement records have been archived to your matter file. Please retain a copy of this letter and your signed Settlement Disbursement Statement for your records.',
-        '',
-        'Sincerely,',
-        '{{Attorney.Name}} | {{Firm.Name}}',
-      ];
-      return DraftEngine.buildDocxFromText(item.title, cat150Lines.join('\n'));
-    }
-
-    const practiceConditionalBlock = this.getPracticeAreaDocumentBlock(item);
-
-    const bodyLines = [
-      `HEUGLY & BLUDWORTH, ATTORNEYS AT LAW — ${item.practiceArea.toUpperCase()}`,
-      item.title.toUpperCase(),
-      '',
-      `Date: {{CurrentDate.Long}}`,
-      'Client: {{Client.Name}} ({{Client.ClientNumber}})',
-      'Client Contact: {{Client.Email}} | {{Client.Phone}} | {{Client.Address}}',
-      'Matter: {{Matter.Title}} ({{Matter.MatterNumber}})',
-      'Responsible Counsel: {{Attorney.Name}} ({{Attorney.Email}})',
-      '',
-      'INSTRUMENT SUMMARY:',
-      item.recipe?.output || `${item.title} prepared from verified client and matter records.`,
-      '',
-      ...practiceConditionalBlock,
-      '',
-      '{{#isContingency}}FEE BASIS: Contingency Fee Representation pursuant to executed engagement terms.{{/isContingency}}',
-      '{{#isHourly}}FEE BASIS: Hourly Representation pursuant to executed engagement terms.{{/isHourly}}',
-      '{{#isFlatFee}}FEE BASIS: Flat-Fee Representation pursuant to executed engagement terms.{{/isFlatFee}}',
-      '',
-      'Prepared and Reviewed by:',
-      '{{Attorney.Name}}',
-      '{{Firm.Name}} | {{Firm.Address}}',
-    ];
-
-    return DraftEngine.buildDocxFromText(item.title, bodyLines.join('\n'));
+    return DraftEngine.buildDocxFromText(item.title, catalogTemplateText(item, firmText), {
+      letterhead: specOf(item).to !== 'court',
+    });
   }
 
   /**
@@ -459,7 +210,7 @@ export class AutomationCatalogService {
     let totalBytes = 0;
     for (const item of catalog.items) {
       const docxBuffer = this.buildCatalogTemplateDocx(item);
-      const fileName = `template_${item.templateCode}_v1.0.docx`;
+      const fileName = `template_${item.templateCode}_${CATALOG_CONTENT_VERSION}.docx`;
       const stored = await StorageService.writeFile(`templates/${item.templateCode}/${fileName}`, docxBuffer);
       totalBytes += stored.fileSizeBytes;
     }
@@ -469,6 +220,10 @@ export class AutomationCatalogService {
   static async listAutomations(query: {
     practiceAreaId?: string;
     practiceArea?: string;
+    category?: string;
+    kind?: string;
+    contentStatus?: string;
+    reviewStatus?: string;
     trigger?: string;
     search?: string;
     page?: number;
@@ -486,6 +241,9 @@ export class AutomationCatalogService {
       const paLower = query.practiceArea.toLowerCase();
       filtered = filtered.filter((i) => i.practiceArea.toLowerCase().includes(paLower));
     }
+    if (query.category) filtered = filtered.filter((i) => i.category === query.category);
+    if (query.kind) filtered = filtered.filter((i) => specOf(i).kind === query.kind);
+    if (query.contentStatus) filtered = filtered.filter((i) => this.contentStatus(i) === query.contentStatus);
     if (query.trigger) {
       const tLower = query.trigger.toLowerCase();
       filtered = filtered.filter((i) => i.trigger.toLowerCase().includes(tLower));
@@ -499,9 +257,13 @@ export class AutomationCatalogService {
           i.title.toLowerCase().includes(s) ||
           i.trigger.toLowerCase().includes(s) ||
           i.fields.toLowerCase().includes(s) ||
+          specOf(i).purpose.toLowerCase().includes(s) ||
           i.practiceArea.toLowerCase().includes(s)
       );
     }
+
+    const reviews = await TemplateWordingService.reviewStates(filtered).catch(() => new Map());
+    if (query.reviewStatus) filtered = filtered.filter((i) => reviews.get(i.templateCode)?.status === query.reviewStatus);
 
     const page = Math.max(1, Number(query.page) || 1);
     const limit = Math.min(300, Math.max(1, Number(query.limit) || 50));
@@ -527,17 +289,32 @@ export class AutomationCatalogService {
       totalPages: Math.ceil(filtered.length / limit) || 1,
       items: paged.map((item) => ({
         ...item,
+        ...this.describe(item),
+        attorneyReview: reviews.get(item.templateCode) || null,
         isMaterialized: materializedCodes.has(item.templateCode) || materializedCodes.has(item.catalogId),
       })),
     };
+  }
+
+  /** What the document is for and who it goes to, from its specification. */
+  private static describe(item: CatalogAutomationItem) {
+    const spec = specOf(item);
+    return { contentStatus: this.contentStatus(item), kind: spec.kind, purpose: spec.purpose, recipient: spec.recipient || spec.to };
   }
 
   static getSummary() {
     const catalog = this.loadCatalog();
     const byPracticeArea: Record<string, { practiceArea: string; practiceAreaId: string; count: number }> = {};
     const triggerSet = new Set<string>();
+    const categories: Record<string, number> = {};
+    const kinds: Record<string, number> = {};
+    const contentStatus: Record<string, number> = {};
+    const count = (bag: Record<string, number>, key: string) => (bag[key] = (bag[key] || 0) + 1);
 
     for (const item of catalog.items) {
+      count(categories, item.category);
+      count(kinds, specOf(item).kind);
+      count(contentStatus, this.contentStatus(item));
       if (!byPracticeArea[item.practiceArea]) {
         byPracticeArea[item.practiceArea] = {
           practiceArea: item.practiceArea,
@@ -554,34 +331,36 @@ export class AutomationCatalogService {
       uniqueTriggersCount: triggerSet.size,
       practiceAreas: Object.values(byPracticeArea),
       triggers: Array.from(triggerSet).sort(),
+      categories: Object.entries(categories).map(([category, n]) => ({ category, count: n })),
+      kinds: Object.entries(kinds).map(([kind, n]) => ({ kind, count: n })),
+      contentStatus,
     };
   }
 
   static async getAutomationById(idOrCode: string) {
-    const catalog = this.loadCatalog();
-    const normalized = idOrCode.trim().toUpperCase();
-    const item = catalog.items.find(
-      (i) =>
-        i.catalogId.toUpperCase() === normalized ||
-        i.templateCode.toUpperCase() === normalized ||
-        String(i.number) === idOrCode.trim()
-    );
-    if (!item) {
-      throw AppError.notFound(`Catalog automation '${idOrCode}' not found.`, 'AUTOMATION_NOT_FOUND');
-    }
+    const item = this.findItem(idOrCode);
 
     let dbTemplate: any = null;
     try {
       dbTemplate = await prisma.documentTemplate.findFirst({
         where: { OR: [{ templateCode: item.templateCode }, { templateCode: item.catalogId }] },
-        include: { versions: { orderBy: { createdAt: 'desc' }, take: 1 } },
+        include: { versions: { where: { status: 'Published' }, orderBy: { createdAt: 'desc' }, take: 1 } },
       });
     } catch {
       // ignore if DB not connected
     }
 
+    const inUse = dbTemplate?.versions?.[0] || null;
     return {
       ...item,
+      ...this.describe(item),
+      requiredWording: requiredWording(item),
+      sections: sectionsOf(item).map(({ key, title, perMatter }) => ({ key, title, perMatter })),
+      requirements: catalogRequirements(item),
+      signatures: specOf(item).sign || [],
+      attachments: specOf(item).attach || [],
+      attorneyReview: (await TemplateWordingService.reviewStates([item]).catch(() => new Map())).get(item.templateCode) || null,
+      activeVersion: inUse ? { versionNumber: inUse.versionNumber, isCurrentContent: inUse.versionNumber.startsWith(CATALOG_CONTENT_VERSION) } : null,
       inferredMappings: this.inferFieldMappings(item),
       isMaterialized: Boolean(dbTemplate),
       templateId: dbTemplate?.id || null,
@@ -622,7 +401,7 @@ export class AutomationCatalogService {
     });
 
     const docxBuffer = this.buildCatalogTemplateDocx(item);
-    const fileName = `template_${item.templateCode}_v1.0.docx`;
+    const fileName = `template_${item.templateCode}_${CATALOG_CONTENT_VERSION}.docx`;
     const stored = await StorageService.writeFile(`templates/${item.templateCode}/${fileName}`, docxBuffer);
     const mappings = this.inferFieldMappings(item);
 
@@ -630,7 +409,7 @@ export class AutomationCatalogService {
       await prisma.templateVersion.create({
         data: {
           templateId: existing.id,
-          versionNumber: 'v1.0',
+          versionNumber: CATALOG_CONTENT_VERSION,
           docxStorageKey: stored.storageKey,
           sha256Checksum: stored.sha256Checksum,
           status: 'Published',
@@ -658,13 +437,13 @@ export class AutomationCatalogService {
         practiceAreaId: paDef.id,
         category: item.category,
         outputFormat: 'BOTH',
-        currentVersion: 'v1.0',
+        currentVersion: CATALOG_CONTENT_VERSION,
         isActive: true,
         isSystemDefault: item.isGlobal,
         createdById: userId,
         versions: {
           create: {
-            versionNumber: 'v1.0',
+            versionNumber: CATALOG_CONTENT_VERSION,
             docxStorageKey: stored.storageKey,
             sha256Checksum: stored.sha256Checksum,
             status: 'Published',
@@ -685,6 +464,91 @@ export class AutomationCatalogService {
     });
 
     return { templateId: createdTemplate.id, templateCode: createdTemplate.templateCode, created: true };
+  }
+
+  /**
+   * BUILT: needs no firm wording. NEEDS_FIRM_WORDING: the facts print, but it cannot be approved until the firm supplies
+   * the legal text. This is what the document needs, not what was decided: see attorneyReview for that.
+   */
+  static contentStatus(item: CatalogAutomationItem): 'BUILT' | 'NEEDS_FIRM_WORDING' {
+    return requiredWording(item) ? 'NEEDS_FIRM_WORDING' : 'BUILT';
+  }
+
+  /**
+   * Adds the current catalog content as a new version of templates that still carry the first imported text.
+   * Older versions and their drafts stay as they are. A template whose newest version the firm made itself is left
+   * alone. Nothing is written unless dryRun is false.
+   */
+  static async publishCatalogContent(
+    currentUser: { id: string; role?: string },
+    options: { dryRun?: boolean; catalogIds?: string[] } = {}
+  ) {
+    const dryRun = options.dryRun !== false;
+    const wanted = options.catalogIds?.length ? new Set(options.catalogIds.map((c) => c.toUpperCase())) : null;
+    const templates = await prisma.documentTemplate.findMany({
+      where: { templateCode: { startsWith: 'CAT-' } },
+      include: { versions: { orderBy: { createdAt: 'desc' } } },
+    });
+    const byCode = new Map(templates.map((t: any) => [t.templateCode, t]));
+    const published: string[] = [];
+    const upToDate: string[] = [];
+    const firmVersionKept: string[] = [];
+    const notRegistered: string[] = [];
+
+    for (const item of this.loadCatalog().items) {
+      if (wanted && !wanted.has(item.catalogId)) continue;
+      const template: any = byCode.get(item.templateCode);
+      if (!template) {
+        notRegistered.push(item.catalogId);
+        continue;
+      }
+      if (template.versions.some((v: any) => v.versionNumber === CATALOG_CONTENT_VERSION)) {
+        upToDate.push(item.catalogId);
+        continue;
+      }
+      const latest = template.versions.find((v: any) => v.status !== 'Rejected');
+      if (latest && !CATALOG_MADE.test(latest.changeSummary || '')) {
+        firmVersionKept.push(item.catalogId);
+        continue;
+      }
+      published.push(item.catalogId);
+      if (dryRun) continue;
+
+      const stored = await StorageService.writeFile(
+        `templates/${item.templateCode}/template_${item.templateCode}_${CATALOG_CONTENT_VERSION}.docx`,
+        this.buildCatalogTemplateDocx(item)
+      );
+      await prisma.$transaction([
+        prisma.templateVersion.create({
+          data: {
+            templateId: template.id,
+            versionNumber: CATALOG_CONTENT_VERSION,
+            docxStorageKey: stored.storageKey,
+            sha256Checksum: stored.sha256Checksum,
+            status: 'Published',
+            changeSummary: `Catalog content ${CATALOG_CONTENT_VERSION}: prints the document's own fields from matter records.`,
+            createdById: currentUser.id,
+            fieldMappings: { create: this.inferFieldMappings(item) },
+          },
+        }),
+        prisma.documentTemplate.update({
+          where: { id: template.id },
+          data: { currentVersion: CATALOG_CONTENT_VERSION },
+        }),
+      ]);
+    }
+
+    if (!dryRun && published.length) {
+      await createAuditLog({
+        userId: currentUser.id,
+        userRole: currentUser.role,
+        action: 'CATALOG_CONTENT_PUBLISHED',
+        resourceType: 'DOCUMENT_TEMPLATE',
+        resourceId: CATALOG_CONTENT_VERSION,
+        details: { version: CATALOG_CONTENT_VERSION, published },
+      });
+    }
+    return { dryRun, version: CATALOG_CONTENT_VERSION, published, upToDate, firmVersionKept, notRegistered };
   }
 
   /**
@@ -730,18 +594,7 @@ export class AutomationCatalogService {
     customOverrides: Record<string, any> = {},
     context: { ipAddress?: string; userAgent?: string } = {}
   ) {
-    const catalog = this.loadCatalog();
-    const normalized = idOrCode.trim().toUpperCase();
-    const item = catalog.items.find(
-      (i) =>
-        i.catalogId.toUpperCase() === normalized ||
-        i.templateCode.toUpperCase() === normalized ||
-        String(i.number) === idOrCode.trim()
-    );
-
-    if (!item) {
-      throw AppError.notFound(`Catalog automation '${idOrCode}' not found.`, 'AUTOMATION_NOT_FOUND');
-    }
+    const item = this.findItem(idOrCode);
 
     // Enforce ethical wall & canonical matter ID resolution (prevents cross-matter leaks)
     const authorizedMatter = await MatterService.getMatterByIdOrNumber(matterId, currentUser);

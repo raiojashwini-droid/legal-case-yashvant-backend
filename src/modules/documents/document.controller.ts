@@ -1,5 +1,7 @@
 import { Response, NextFunction } from 'express';
+import { hiddenFromClient } from '../../utils/late-columns.js';
 import { DocumentService } from './document.service.js';
+import { DraftService } from './drafts/draft.service.js';
 import { AuthenticatedRequest } from '../auth/auth.types.js';
 import { AppError } from '../../errors/AppError.js';
 
@@ -32,9 +34,10 @@ export class DocumentController {
   static async getDocumentById(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const document = await DocumentService.getDocumentByIdOrCode(req.params.id, req.user!);
+      const hidden = await hiddenFromClient(document.matterId ? [document.matterId] : []);
       res.status(200).json({
         success: true,
-        data: { document },
+        data: { document: { ...document, clientVisible: !hidden.has(document.id) } },
       });
     } catch (err) {
       next(err);
@@ -43,12 +46,16 @@ export class DocumentController {
 
   static async createDocument(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      const document = await DocumentService.createDocument(req.body, {
-        userId: req.user!.id,
-        userRole: req.user!.role,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      const document = await DocumentService.createDocument(
+        req.body,
+        {
+          userId: req.user!.id,
+          userRole: req.user!.role,
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent'),
+        },
+        req.user!
+      );
 
       res.status(201).json({
         success: true,
@@ -88,7 +95,8 @@ export class DocumentController {
           userRole: req.user!.role,
           ipAddress: req.ip,
           userAgent: req.get('user-agent'),
-        }
+        },
+        req.user!
       );
 
       res.status(201).json({
@@ -121,7 +129,8 @@ export class DocumentController {
           ipAddress: req.ip,
           userAgent: req.get('user-agent'),
         },
-        file?.buffer
+        file?.buffer,
+        req.user!
       );
 
       res.status(201).json({
@@ -162,12 +171,17 @@ export class DocumentController {
 
   static async restoreVersion(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      const version = await DocumentService.restoreVersion(req.params.id, req.params.versionId, {
-        userId: req.user!.id,
-        userRole: req.user!.role,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      const version = await DocumentService.restoreVersion(
+        req.params.id,
+        req.params.versionId,
+        {
+          userId: req.user!.id,
+          userRole: req.user!.role,
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent'),
+        },
+        req.user!
+      );
       res.status(201).json({
         success: true,
         message: `Historical version restored as new version '${version.versionLabel}'.`,
@@ -181,12 +195,17 @@ export class DocumentController {
   static async runOcrExtraction(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
       const versionId = (req.body?.versionId as string | undefined) || (req.query.versionId as string | undefined);
-      const result = await DocumentService.runOcrExtraction(req.params.id, versionId, {
-        userId: req.user!.id,
-        userRole: req.user!.role,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      const result = await DocumentService.runOcrExtraction(
+        req.params.id,
+        versionId,
+        {
+          userId: req.user!.id,
+          userRole: req.user!.role,
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent'),
+        },
+        req.user!
+      );
       res.status(200).json({
         success: true,
         message: `OCR & entity extraction completed (${result.extraction.method}).`,
@@ -221,14 +240,37 @@ export class DocumentController {
     }
   }
 
+  static async setClientVisibility(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const document = await DocumentService.setClientVisibility(
+        req.params.id,
+        req.body.visible,
+        { userId: req.user!.id, userRole: req.user!.role, ipAddress: req.ip, userAgent: req.get('user-agent') },
+        req.user!
+      );
+      res.status(200).json({
+        success: true,
+        message: `Document '${document.documentCode}' is ${req.body.visible ? 'shown to' : 'hidden from'} the client.`,
+        data: { document },
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
   static async updateDocument(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      const document = await DocumentService.updateDocumentMetadata(req.params.id, req.body, {
-        userId: req.user!.id,
-        userRole: req.user!.role,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      const document = await DocumentService.updateDocumentMetadata(
+        req.params.id,
+        req.body,
+        {
+          userId: req.user!.id,
+          userRole: req.user!.role,
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent'),
+        },
+        req.user!
+      );
 
       res.status(200).json({
         success: true,
@@ -242,16 +284,56 @@ export class DocumentController {
 
   static async deleteDocument(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
     try {
-      await DocumentService.deleteDocument(req.params.id, {
-        userId: req.user!.id,
-        userRole: req.user!.role,
-        ipAddress: req.ip,
-        userAgent: req.get('user-agent'),
-      });
+      await DocumentService.deleteDocument(
+        req.params.id,
+        {
+          userId: req.user!.id,
+          userRole: req.user!.role,
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent'),
+        },
+        req.user!
+      );
 
       res.status(200).json({
         success: true,
         message: 'Document record deleted successfully.',
+      });
+    } catch (err) {
+      next(err);
+    }
+  }
+
+  static async recordWetInkExecution(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
+    try {
+      const file = (req as any).file as Express.Multer.File | undefined;
+      const body = req.body || {};
+      const result = await DraftService.recordWetInkExecution(
+        {
+          matterId: body.matterId || undefined,
+          draftId: body.draftId || undefined,
+          documentId: body.documentId || undefined,
+          signerName: body.signerName,
+          signerEmail: body.signerEmail || undefined,
+          signedAt: body.signedAt || undefined,
+          documentTitle: body.documentTitle || undefined,
+          notes: body.notes || undefined,
+          fileName: file?.originalname || body.fileName || undefined,
+          fileType: file?.mimetype || body.fileType || undefined,
+          fileBuffer: file?.buffer,
+          fileContentBase64: body.fileContentBase64 || undefined,
+        },
+        req.user!,
+        {
+          ipAddress: req.ip,
+          userAgent: req.get('user-agent'),
+        }
+      );
+
+      res.status(200).json({
+        success: true,
+        message: 'Wet-ink signature execution persisted cleanly.',
+        data: result,
       });
     } catch (err) {
       next(err);

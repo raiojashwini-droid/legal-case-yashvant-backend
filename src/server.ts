@@ -1,6 +1,7 @@
 import { app } from './app.js';
 import { config } from './config/env.js';
 import {
+  prisma,
   testDirectMySqlConnection,
   testPrismaConnection,
   connectWithRetry,
@@ -11,6 +12,9 @@ import { AutoDraftService } from './modules/documents/events/auto-draft.service.
 import { BackupService } from './modules/backup/backup.service.js';
 import { IntegrationsService } from './modules/integrations/integrations.service.js';
 import { IntegrationSchedulerService } from './modules/integrations/integration-sync.service.js';
+import { DeadlineAlertScheduler } from './modules/notifications/deadline-alerts.service.js';
+import { PIWorkflowAutomationService } from './modules/personal-injury/pi.workflow.js';
+import { EscalationScheduler } from './modules/workflows/workflow-rules.service.js';
 
 async function bootstrap() {
   console.log('================================================================');
@@ -65,6 +69,31 @@ async function bootstrap() {
 
   // Background auto-sync for connected integrations (Outlook, Calendar, Timing, Graph webhook renewal)
   IntegrationSchedulerService.start();
+
+  // Overdue tasks and stalled matters go to a supervisor under the firm's escalation rules
+  EscalationScheduler.start();
+
+  // Court deadline reminders by e-mail and SMS, only when DEADLINE_ALERTS is set
+  DeadlineAlertScheduler.start();
+
+  // Hourly task reminder & overdue escalation sweep (PIWorkflowAutomationService)
+  const runWorkflowAutomationSweep = async () => {
+    try {
+      const systemActor = await prisma.user.findFirst({
+        where: { role: 'super_admin', status: 'Active' },
+        select: { id: true, role: true },
+        orderBy: { createdAt: 'asc' },
+      });
+      if (!systemActor) return;
+      const actor = { userId: systemActor.id, userRole: systemActor.role };
+      await PIWorkflowAutomationService.processScheduledReminders({}, actor);
+      await PIWorkflowAutomationService.processOverdueTasks({}, actor);
+    } catch (err: any) {
+      logger.warn('Scheduled workflow reminder/overdue sweep skipped', { error: err?.message });
+    }
+  };
+  const workflowInterval = setInterval(runWorkflowAutomationSweep, 60 * 60 * 1000);
+  workflowInterval.unref?.();
 
   const server = app.listen(config.port, () => {
     logger.info(`API Server listening on http://localhost:${config.port}`, {

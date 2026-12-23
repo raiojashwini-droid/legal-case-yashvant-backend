@@ -133,6 +133,11 @@ const tx: any = {
       if (staleExecutionRead) return null;
       return state.executions.find((e) => e.settlementVersionId === where.settlementVersionId) || null;
     },
+    // Used for "has any version on this matter been paid out?"
+    findFirst: async () => {
+      if (staleExecutionRead || !state.executions.length) return null;
+      return { ...state.executions[0], settlementVersion: { versionNumber: 1 } };
+    },
     create: async ({ data }: any) => {
       maybeFail('pISettlementExecution.create');
       executionCreateData.push(data);
@@ -152,6 +157,13 @@ const tx: any = {
       return rec;
     },
   },
+  expense: {
+    findMany: async () => [{ id: 'exp-1', amount: D(3000), status: 'Unbilled' }],
+    updateMany: async () => ({ count: 1 }),
+  },
+  // No settlement of this matter has been confirmed as a separate recovery.
+  pISettlementDisbursement: { update: async () => ({}), findMany: async () => [{ id: 'sd-1' }] },
+  auditLog: { findMany: async () => [] },
   pISettlementDisbursementVersion: {
     update: async ({ data }: any) => { maybeFail('version.update'); state.version = { ...state.version, ...data }; return state.version; },
   },
@@ -250,7 +262,7 @@ async function scenario(label: string, lienPayoff: number, net: number) {
     assert.equal(settlements[0].versions[0].executionRecord.totalDisbursed, 100000);
     assert.equal(PersonalInjuryService.computeTotalDisbursed(state.executions[0]), 100000);
   });
-  await t(`${label}: GL journals balance; trust 1020/2100 net 0; operating 1010 Dr $33k vs Cr 4000 $33k (4000 expense mapping confirmed as blocked observation)`, async () => {
+  await t(`${label}: GL journals balance; trust 1020/2100 net 0; operating 1010 Dr $33k vs Cr 4000 $30k & Cr 5000 $3k`, async () => {
     for (const j of state.journals) {
       assert.equal(round(sum(j.entries, (e) => e.debit)), round(sum(j.entries, (e) => e.credit)));
     }
@@ -258,9 +270,8 @@ async function scenario(label: string, lienPayoff: number, net: number) {
     assert.equal(acct(1020, 'debit'), 100000); assert.equal(acct(1020, 'credit'), 100000);
     assert.equal(acct(2100, 'debit'), 100000); assert.equal(acct(2100, 'credit'), 100000);
     assert.equal(acct(1010, 'debit'), 33000);
-    // Current unconfirmed behavior (Finding 2 BLOCKED pending Dusten confirmation): both fee ($30k) and costs ($3k) credit 4000.
-    assert.equal(acct(4000, 'credit'), 33000);
-    assert.equal(acct(5000, 'credit'), 0);
+    assert.equal(acct(4000, 'credit'), 30000);
+    assert.equal(acct(5000, 'credit'), 3000);
   });
   await t(`${label}: repeat execution returns idempotent:true with derived totalDisbursed and no new records`, async () => {
     const before = { tt: state.trustTx.length, j: state.journals.length, ex: state.executions.length, a: auditCalls };
@@ -287,10 +298,24 @@ async function main() {
     assert.equal(state.trustTx.length, 0); assert.equal(state.journals.length, 0);
   });
 
+  await t('Second version of a paid settlement is refused, with no lien involved (SETTLEMENT_ALREADY_EXECUTED)', async () => {
+    reset(0, 67000);
+    await PersonalInjuryService.executeSettlement('m1', 'ver-1', user);
+    const txCount = state.trustTx.length;
+    const journalCount = state.journals.length;
+    state.version = { ...makeVersion(0, 67000), id: 'ver-2', versionNumber: 2 };
+    await rejects(PersonalInjuryService.executeSettlement('m1', 'ver-2', user), 'SETTLEMENT_ALREADY_EXECUTED');
+    assert.equal(state.executions.length, 1);
+    assert.equal(state.trustTx.length, txCount);
+    assert.equal(state.journals.length, journalCount);
+  });
+
   await t('Lien register: duplicate lien disbursement blocked across versions (DUPLICATE_LIEN_DISBURSEMENT)', async () => {
     reset(7000, 60000);
     await PersonalInjuryService.executeSettlement('m1', 'ver-1', user);
-    // Now attempt to execute a second version ver-2 pointing to the same lien
+    // Now attempt to execute a second version ver-2 pointing to the same lien.
+    // The already-paid check is made to miss, to prove the lien check still stops it on its own.
+    staleExecutionRead = true;
     state.version = { ...makeVersion(7000, 60000), id: 'ver-2', versionNumber: 2 };
     await rejects(
       PersonalInjuryService.executeSettlement('m1', 'ver-2', user, {
@@ -313,6 +338,7 @@ async function main() {
     await PersonalInjuryService.executeSettlement('m1', 'ver-1', user);
     const snap = { tt: state.trustTx.length, j: state.journals.length, ex: state.executions.length, bal: state.subLedger.balance };
     staleExecutionRead = true;
+    state.version = { ...state.version, isImmutable: false, versionStatus: 'DRAFT' };
     await rejects(PersonalInjuryService.executeSettlement('m1', 'ver-1', user), 'P2002');
     assert.deepEqual({ tt: state.trustTx.length, j: state.journals.length, ex: state.executions.length, bal: state.subLedger.balance }, snap);
   });
@@ -322,6 +348,7 @@ async function main() {
     await PersonalInjuryService.executeSettlement('m1', 'ver-1', user);
     const snap = { tt: state.trustTx.length, j: state.journals.length, ex: state.executions.length, bal: state.subLedger.balance };
     staleExecutionRead = true;
+    state.version = { ...state.version, isImmutable: false, versionStatus: 'DRAFT' };
     await rejects(
       PersonalInjuryService.executeSettlement('m1', 'ver-1', user, {
         lienAllocations: [{ lienId: 'lien-ihc-1', payoffAmount: 7000 }],

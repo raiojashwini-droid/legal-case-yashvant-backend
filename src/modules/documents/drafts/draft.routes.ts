@@ -11,6 +11,8 @@ import {
   approveDraftSchema,
   rejectDraftSchema,
   sendDraftSchema,
+  submitDraftSchema,
+  draftEnclosuresSchema,
 } from './draft.validation.js';
 
 export const draftRouter = Router();
@@ -101,6 +103,14 @@ draftRouter.patch(
   RegenerationController.markManualEdits
 );
 
+// Ask the attorney to review a complete draft
+draftRouter.post(
+  '/:id/submit-review',
+  requirePermission('documents:upload'),
+  validateRequest({ body: submitDraftSchema }),
+  DraftController.submitForReview
+);
+
 // 8. Approval: Finalize draft into legal document and complete review task
 draftRouter.post(
   '/:id/approve',
@@ -123,6 +133,20 @@ draftRouter.post(
   requirePermission('documents:send'),
   validateRequest({ body: sendDraftSchema }),
   DraftController.sendDraft
+);
+
+// Files that go out with a letter, and the letter packed together with them
+draftRouter.put(
+  '/:id/enclosures',
+  requirePermission('documents:upload'),
+  validateRequest({ body: draftEnclosuresSchema }),
+  DraftController.setEnclosures
+);
+
+draftRouter.get(
+  '/:id/package',
+  requirePermission('documents:view'),
+  DraftController.downloadPackage
 );
 
 // 11. Retrieve specific draft metadata

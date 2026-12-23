@@ -9,6 +9,7 @@ import { StorageService } from '../documents/storage/storage.service.js';
 import { OcrService } from '../documents/ocr/ocr.service.js';
 import { PortalCredentialService } from './portal-credential.service.js';
 import { MailerService } from '../../utils/mailer.js';
+import { hiddenFromClient } from '../../utils/late-columns.js';
 import { BrandingService } from '../settings/branding.service.js';
 import {
   ClientPortalUser,
@@ -87,6 +88,7 @@ export class ClientPortalService {
         email: client.email,
         role: 'client',
         permissions: ['portal:read', 'portal:write', 'portal:sign'],
+        tokenVersion: await PortalCredentialService.credentialVersion(client.id),
       },
       '1h'
     );
@@ -407,25 +409,29 @@ export class ClientPortalService {
 
   /**
    * List non-privileged documents for an authorized matter.
-   * Explicitly excludes privileged attorney work product (isPrivileged: false).
+   * Explicitly excludes privileged attorney work product (isPrivileged: false) and anything the firm has hidden.
    */
   static async getMatterDocuments(clientId: string, matterId: string): Promise<ClientPortalDocument[]> {
     await this.verifyMatterOwnership(clientId, matterId);
 
-    const documents = await prisma.document.findMany({
-      where: {
-        matterId,
-        clientId,
-        isPrivileged: false,
-      },
-      include: {
-        versions: {
-          orderBy: { uploadedAt: 'desc' },
-          take: 1,
+    const [records, hidden] = await Promise.all([
+      prisma.document.findMany({
+        where: {
+          matterId,
+          clientId,
+          isPrivileged: false,
         },
-      },
-      orderBy: { createdAt: 'desc' },
-    });
+        include: {
+          versions: {
+            orderBy: { uploadedAt: 'desc' },
+            take: 1,
+          },
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      hiddenFromClient([matterId]),
+    ]);
+    const documents = records.filter((d) => !hidden.has(d.id));
 
     const docIds = documents.map((d) => d.id);
     const signedAudits =
@@ -739,7 +745,7 @@ export class ClientPortalService {
       },
     });
 
-    if (!doc) {
+    if (!doc || (await hiddenFromClient([matterId])).has(doc.id)) {
       throw AppError.notFound('Document not found or access restricted.', 'DOC_NOT_FOUND');
     }
 
@@ -881,6 +887,10 @@ export class ClientPortalService {
       throw AppError.forbidden('Access denied. You cannot sign documents that do not belong to you.', 'SIGN_FORBIDDEN');
     }
 
+    if ((await hiddenFromClient([doc.matterId])).has(doc.id)) {
+      throw AppError.notFound(`Document '${payload.documentId}' not found.`, 'DOC_NOT_FOUND');
+    }
+
     let signatureStorageKey: string | undefined;
     let signatureImageSha256: string | undefined;
     if (payload.signatureImageBase64) {
@@ -977,6 +987,48 @@ export class ClientPortalService {
       transactionReference: p.transactionReference || null,
       paymentDate: p.receivedDate.toISOString().split('T')[0],
       status: 'Recorded',
+    }));
+  }
+
+  /**
+   * Lists open attorney document requests ([DOC_REQ] tasks) for an authorized client matter.
+   */
+  static async getMatterDocumentRequests(
+    clientId: string,
+    matterId: string
+  ): Promise<
+    Array<{
+      id: string;
+      taskCode: string;
+      title: string;
+      description: string;
+      dueDate: string;
+      priority: string;
+      status: string;
+    }>
+  > {
+    await this.verifyMatterOwnership(clientId, matterId);
+
+    const tasks = await prisma.task.findMany({
+      where: {
+        matterId,
+        status: { not: 'Completed' },
+        OR: [
+          { description: { contains: '[DOC_REQ]' } },
+          { title: { contains: 'Document Request' } },
+        ],
+      },
+      orderBy: { dueDate: 'asc' },
+    });
+
+    return tasks.map((t) => ({
+      id: t.id,
+      taskCode: t.taskCode,
+      title: t.title.replace(/^\[?DOC_REQ\]?\s*:?\s*/i, ''),
+      description: (t.description || '').replace(/\[DOC_REQ\]\s*/gi, '').trim(),
+      dueDate: t.dueDate.toISOString().split('T')[0],
+      priority: t.priority,
+      status: t.status,
     }));
   }
 }

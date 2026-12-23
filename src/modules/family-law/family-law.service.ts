@@ -3,166 +3,151 @@
  * Family Law Practice Module Service
  */
 
-import { prisma } from '../../config/database.js';
-import { AppError } from '../../errors/AppError.js';
-import { createAuditLog } from '../../utils/auditLogger.js';
 import { AuthenticatedUser } from '../auth/auth.types.js';
 import { DocumentEventBus } from '../documents/events/event-bus.js';
+import { bool, CaseStore, date, DEFAULTED, EntryStore, invalidField, longText, money, REQUIRED, text } from '../practice-areas/practice-records.js';
 
-export class FamilyLawService {
-  static async getFamilyLawCase(matterId: string) {
-    if (!matterId) throw AppError.badRequest('Matter ID is required');
+export const familyLawCases = new CaseStore({
+  model: 'familyLawCase',
+  resource: 'FAMILY_LAW_CASE',
+  label: 'family law case',
+  fields: {
+    caseType: text(100, REQUIRED),
+    courtDocketNumber: text(100),
+    marriageDate: date(),
+    separationDate: date(),
+    hasMinorChildren: bool(DEFAULTED),
+    custodyArrangement: text(150),
+    monthlyChildSupport: money({ max: 1e8 }),
+    monthlyAlimony: money({ max: 1e8 }),
+    status: text(50, DEFAULTED),
+    mediationDate: date(),
+    notes: longText(),
+  },
+  include: { orders: { orderBy: { entryDate: 'desc' } } },
+  auditDetails: (c) => ({ caseType: c.caseType, status: c.status }),
+});
 
-    let famCase = await prisma.familyLawCase.findUnique({
-      where: { matterId },
-      include: {
-        matter: {
-          select: {
-            id: true,
-            title: true,
-            matterNumber: true,
-            status: true,
-            client: { select: { id: true, name: true, clientNumber: true } },
-          },
-        },
-        orders: { orderBy: { entryDate: 'desc' } },
-      },
-    });
+export const familyOrders = new EntryStore(familyLawCases, {
+  model: 'familyLawOrder',
+  resource: 'FAMILY_LAW_ORDER',
+  label: 'Order',
+  parentKey: 'familyLawCaseId',
+  fields: {
+    orderTitle: text(200, REQUIRED),
+    orderType: text(100, REQUIRED),
+    entryDate: date(),
+    effectiveDate: date(),
+    signedByJudge: text(150),
+    status: text(50, DEFAULTED),
+    summaryTerms: longText(),
+  },
+  orderBy: { entryDate: 'desc' },
+  auditDetails: (o) => ({ title: o.orderTitle, type: o.orderType }),
+});
 
-    if (!famCase) {
-      const matter = await prisma.matter.findUnique({ where: { id: matterId } });
-      if (!matter) throw AppError.notFound('Matter not found');
+export const PROPERTY_CLASSES = ['Marital', 'Separate - Petitioner', 'Separate - Respondent', 'Mixed', 'Disputed'];
 
-      try {
-        famCase = await prisma.familyLawCase.create({
-          data: {
-            matterId,
-            caseType: 'Divorce / Dissolution',
-            status: 'Filing Pending',
-          },
-          include: {
-            matter: {
-              select: {
-                id: true,
-                title: true,
-                matterNumber: true,
-                status: true,
-                client: { select: { id: true, name: true, clientNumber: true } },
-              },
-            },
-            orders: true,
-          },
-        });
-      } catch (err: any) {
-        // Two concurrent GETs for the same matter can both miss the row and both try to create it.
-        // The loser hits the unique matterId constraint (P2002): read the row the winner created.
-        if (err?.code !== 'P2002') throw err;
-        famCase = await prisma.familyLawCase.findUnique({
-          where: { matterId },
-          include: {
-            matter: {
-              select: {
-                id: true,
-                title: true,
-                matterNumber: true,
-                status: true,
-                client: { select: { id: true, name: true, clientNumber: true } },
-              },
-            },
-            orders: { orderBy: { entryDate: 'desc' } },
-          },
-        });
-        if (!famCase) throw err;
+/** Property and debts, with the split the firm proposes. Nothing is divided automatically. */
+export const propertyItems = new EntryStore(familyLawCases, {
+  model: 'familyPropertyItem',
+  resource: 'FAMILY_PROPERTY_ITEM',
+  label: 'Property or debt',
+  parentKey: 'familyLawCaseId',
+  fields: {
+    itemType: text(20, { required: true, oneOf: ['ASSET', 'DEBT'] }),
+    description: longText(REQUIRED),
+    category: text(100),
+    classification: text(50, { required: true, oneOf: PROPERTY_CLASSES }),
+    fairMarketValue: money(),
+    encumbrance: money(),
+    titleHolder: text(150),
+    proposedAward: text(50, { oneOf: ['Petitioner', 'Respondent', 'Divided', 'Sold', 'Undecided'] }),
+    petitionerAmount: money(),
+    respondentAmount: money(),
+    notes: longText(),
+  },
+  orderBy: { createdAt: 'asc' },
+  check: (p) => {
+    if (p.itemType === 'DEBT' && Number(p.fairMarketValue || 0) > 0) {
+      throw invalidField('fairMarketValue', 'is for property. Enter a debt under encumbrance');
+    }
+    if (p.itemType === 'DEBT' && !Number(p.encumbrance || 0)) throw invalidField('encumbrance', 'must hold the amount of the debt');
+    const given = [p.petitionerAmount, p.respondentAmount].filter((v) => v !== null && v !== undefined);
+    if (p.proposedAward === 'Divided' && given.length !== 2) {
+      throw invalidField(p.petitionerAmount == null ? 'petitionerAmount' : 'respondentAmount', 'is needed when the item is divided');
+    }
+    if (p.proposedAward === 'Divided') {
+      const net = Math.abs(Number(p.fairMarketValue || 0) - Number(p.encumbrance || 0));
+      if (Math.abs(Number(p.petitionerAmount) + Number(p.respondentAmount) - net) > 0.01) {
+        throw invalidField('petitionerAmount', `and respondentAmount must add up to the net value of $${net.toFixed(2)}`);
       }
     }
+  },
+  auditDetails: (p) => ({ itemType: p.itemType, classification: p.classification, proposedAward: p.proposedAward }),
+});
 
-    return famCase;
+export class FamilyLawService {
+  /** What each party would receive under the recorded proposal. The equalizing payment is arithmetic, not advice. */
+  static async propertyDivision(matterId: string) {
+    const items = await propertyItems.list(matterId);
+    const cents = (value: any) => Math.round(Number(value || 0) * 100);
+    const net = (i: any) => cents(i.fairMarketValue) - cents(i.encumbrance);
+    const sums = { petitioner: 0, respondent: 0, sold: 0, undecided: 0 };
+    const classes: Record<string, number> = Object.fromEntries(PROPERTY_CLASSES.map((c) => [c, 0]));
+    let maritalPetitioner = 0;
+    let maritalRespondent = 0;
+
+    for (const item of items) {
+      const value = net(item);
+      classes[item.classification] += value;
+      const sign = value < 0 ? -1 : 1;
+      const share =
+        item.proposedAward === 'Petitioner' ? { p: value, r: 0 }
+        : item.proposedAward === 'Respondent' ? { p: 0, r: value }
+        : item.proposedAward === 'Divided' ? { p: sign * cents(item.petitionerAmount), r: sign * cents(item.respondentAmount) }
+        : null;
+      if (!share) {
+        sums[item.proposedAward === 'Sold' ? 'sold' : 'undecided'] += value;
+        continue;
+      }
+      sums.petitioner += share.p;
+      sums.respondent += share.r;
+      if (item.classification === 'Marital') {
+        maritalPetitioner += share.p;
+        maritalRespondent += share.r;
+      }
+    }
+    const difference = maritalPetitioner - maritalRespondent;
+    const dollars = (record: Record<string, number>) => Object.fromEntries(Object.entries(record).map(([k, v]) => [k, v / 100]));
+    return {
+      items: items.map((i) => ({ ...i, netValue: net(i) / 100 })),
+      byParty: dollars(sums),
+      byClassification: dollars(classes),
+      /** What one party would pay the other for equal halves of the marital items that are already awarded. */
+      equalHalves: {
+        payer: difference > 0 ? 'Petitioner' : difference < 0 ? 'Respondent' : null,
+        amount: Math.abs(difference) / 200,
+      },
+    };
+  }
+
+  /** Saved details, or null when none have been saved. */
+  static getFamilyLawCase(matterId: string) {
+    return familyLawCases.get(matterId);
   }
 
   static async saveFamilyLawCase(matterId: string, data: any, currentUser: AuthenticatedUser) {
-    if (!matterId) throw AppError.badRequest('Matter ID is required');
-
-    const updated = await prisma.familyLawCase.upsert({
-      where: { matterId },
-      update: {
-        caseType: data.caseType,
-        courtDocketNumber: data.courtDocketNumber,
-        marriageDate: data.marriageDate ? new Date(data.marriageDate) : undefined,
-        separationDate: data.separationDate ? new Date(data.separationDate) : undefined,
-        hasMinorChildren: data.hasMinorChildren !== undefined ? Boolean(data.hasMinorChildren) : undefined,
-        custodyArrangement: data.custodyArrangement,
-        monthlyChildSupport: data.monthlyChildSupport !== undefined ? Number(data.monthlyChildSupport) : undefined,
-        monthlyAlimony: data.monthlyAlimony !== undefined ? Number(data.monthlyAlimony) : undefined,
-        status: data.status,
-        mediationDate: data.mediationDate ? new Date(data.mediationDate) : undefined,
-        notes: data.notes,
-      },
-      create: {
-        matterId,
-        caseType: data.caseType || 'Divorce / Dissolution',
-        courtDocketNumber: data.courtDocketNumber,
-        marriageDate: data.marriageDate ? new Date(data.marriageDate) : undefined,
-        separationDate: data.separationDate ? new Date(data.separationDate) : undefined,
-        hasMinorChildren: Boolean(data.hasMinorChildren),
-        custodyArrangement: data.custodyArrangement,
-        monthlyChildSupport: Number(data.monthlyChildSupport) || 0,
-        monthlyAlimony: Number(data.monthlyAlimony) || 0,
-        status: data.status || 'Filing Pending',
-        mediationDate: data.mediationDate ? new Date(data.mediationDate) : undefined,
-        notes: data.notes,
-      },
-    });
-
-    await createAuditLog({
-      userId: currentUser.id,
-      userRole: currentUser.role,
-      action: 'FAMILY_LAW_CASE_UPDATED',
-      resourceType: 'FAMILY_LAW_CASE',
-      resourceId: updated.id,
-      details: { matterId, caseType: updated.caseType, status: updated.status },
-    });
-
-    DocumentEventBus.emitAsync('catalog.family_matter_opened', { matterId }, { user: currentUser });
-
-    return updated;
+    const saved = await familyLawCases.save(matterId, data, currentUser);
+    DocumentEventBus.emitAsync('catalog.family_matter_opened', { matterId: saved.matterId }, { user: currentUser });
+    return saved;
   }
 
-  static async getOrders(matterId: string) {
-    const famCase = await this.getFamilyLawCase(matterId);
-    return prisma.familyLawOrder.findMany({
-      where: { familyLawCaseId: famCase.id },
-      orderBy: { entryDate: 'desc' },
-    });
+  static getOrders(matterId: string) {
+    return familyOrders.list(matterId);
   }
 
-  static async createOrder(matterId: string, data: any, currentUser: AuthenticatedUser) {
-    if (!data || !data.orderTitle || !data.orderType) {
-      throw AppError.badRequest('Order title and order type are required');
-    }
-    const famCase = await this.getFamilyLawCase(matterId);
-
-    const order = await prisma.familyLawOrder.create({
-      data: {
-        familyLawCaseId: famCase.id,
-        orderTitle: data.orderTitle,
-        orderType: data.orderType,
-        entryDate: data.entryDate ? new Date(data.entryDate) : null,
-        effectiveDate: data.effectiveDate ? new Date(data.effectiveDate) : null,
-        signedByJudge: data.signedByJudge || null,
-        status: data.status || 'Active',
-        summaryTerms: data.summaryTerms || null,
-      },
-    });
-
-    await createAuditLog({
-      userId: currentUser.id,
-      userRole: currentUser.role,
-      action: 'FAMILY_LAW_ORDER_CREATED',
-      resourceType: 'FAMILY_LAW_ORDER',
-      resourceId: order.id,
-      details: { title: order.orderTitle, type: order.orderType },
-    });
-
-    return order;
+  static createOrder(matterId: string, data: any, currentUser: AuthenticatedUser) {
+    return familyOrders.create(matterId, data, currentUser);
   }
 }

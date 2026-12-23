@@ -100,11 +100,11 @@ app.use(
   })
 );
 
-// Global Rate Limiter: max 300 requests per 15 minutes per IP
+// Global Rate Limiter: max 3000 requests per 15 minutes per IP (accommodates 50+ office users sharing one NAT IP)
 // Skips root / and /api/v1/health to ensure system monitoring is never throttled
 const globalApiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
-  max: 300,
+  max: 3000,
   standardHeaders: true,
   legacyHeaders: false,
   skip: (req) => req.path === '/' || req.path === '/api/v1/health',
@@ -151,8 +151,10 @@ app.get('/', (req: Request, res: Response) => {
 // Health Check Endpoint
 app.get('/api/v1/health', async (req: Request, res: Response) => {
   const startTime = Date.now();
-  const dbStatus = await testDirectMySqlConnection();
-  const prismaStatus = await testPrismaConnection();
+  const [dbStatus, prismaStatus] = await Promise.all([
+    testDirectMySqlConnection(),
+    testPrismaConnection(),
+  ]);
   const dbLatencyMs = Date.now() - startTime;
 
   const isHealthy = dbStatus.connected || prismaStatus.connected;

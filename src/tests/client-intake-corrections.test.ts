@@ -380,6 +380,7 @@ async function runTests() {
       {
         id: 'ver-096-1',
         versionNumber: 'v1.0',
+        status: 'Published',
         docxStorageKey: 'templates/test-fixtures/UT-PI-DEM-140.docx',
         fieldMappings: [
           { placeholderTag: '{{INSURANCE_COMPANY}}', sourceEntity: 'InsurancePolicy', sourceField: 'insuranceCompany', isRequired: true },
@@ -420,7 +421,10 @@ async function runTests() {
     },
   };
 
+  (prisma as any).$transaction = async (work: any) => (typeof work === 'function' ? work(prisma) : Promise.all(work));
+  (prisma as any).$queryRaw = async () => [];
   (prisma as any).documentDraft = {
+    findMany: async () => [...db.documentDrafts.values()],
     count: async () => db.documentDrafts.size,
     findUnique: async ({ where }: any) => {
       for (const d of db.documentDrafts.values()) {
