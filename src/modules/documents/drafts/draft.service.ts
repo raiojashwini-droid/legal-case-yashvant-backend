@@ -5,11 +5,12 @@ import crypto from 'crypto';
 import { prisma } from '../../../config/database.js';
 import { screenedMatterConditions } from '../../../middleware/matterAccess.js';
 import { AppError } from '../../../errors/AppError.js';
-import { createAuditLog } from '../../../utils/auditLogger.js';
+import { actorName, createAuditLog } from '../../../utils/auditLogger.js';
 import { logger } from '../../../utils/logger.js';
 import { MatterService } from '../../matters/matter.service.js';
 import { AuthenticatedUser } from '../../auth/auth.types.js';
 import { DraftDataResolver } from './draft.data-resolver.js';
+import { describeConflict, findWordingConflicts, matterFacts, typedIncidentDateConflict, typedFactConflicts, typedTexts } from './wording-consistency.js';
 import { DraftEngine } from './draft.engine.js';
 import { DraftEnclosureService, enclosuresOf } from './draft-enclosures.service.js';
 import { TaskService } from '../../tasks/task.service.js';
@@ -386,7 +387,11 @@ export class DraftService {
         evictionsCase: true,
         staffAssignments: { include: { user: { select: { name: true, role: true } } } },
         relatedParties: { orderBy: { createdAt: 'asc' } },
-        tasks: { where: { status: { not: 'Completed' } }, orderBy: { dueDate: 'asc' }, take: 25 },
+        // Every open task: a cut-off list, or one filled by the drafts' own review tasks, would hide real work.
+        tasks: {
+          where: { status: { notIn: ['Completed', 'Cancelled'] }, NOT: { title: { startsWith: 'Review Document Draft' } } },
+          orderBy: { dueDate: 'asc' },
+        },
         invoices: { orderBy: { dueDate: 'asc' } },
         medicalRecordRequests: { orderBy: { createdAt: 'desc' } },
         documentDrafts: {
@@ -1275,7 +1280,32 @@ export class DraftService {
         OR: [{ id: draftId }, { draftCode: draftId }],
       },
       include: {
-        matter: { select: { id: true, matterNumber: true, title: true, responsibleAttorneyId: true } },
+        matter: {
+          select: {
+            id: true,
+            matterNumber: true,
+            title: true,
+            responsibleAttorneyId: true,
+            // The facts the text is compared with before it is approved.
+            client: { select: { name: true } },
+            incidents: { select: { incidentDate: true, reportNumber: true } },
+            caseDocketNumber: true,
+            insurancePolicies: { select: { insuranceCompany: true, insuredName: true, claimNumber: true, policyNumber: true, adjusterName: true } },
+            demandPackages: { select: { claimNumber: true, demandedAmount: true, recipientCarrier: true, deadlineDate: true } },
+            medicalProviders: { select: { providerName: true, facilityAddress: true } },
+            wageLossRecords: { select: { employerName: true } },
+            liens: { select: { lienholderName: true } },
+            litigationCase: { select: { caseDocketNumber: true } },
+            bankruptcyCase: { select: { caseNumber: true, trusteeName: true, chapter: true, meeting341Date: true, monthlyGrossIncome: true } },
+            immigrationCase: { select: { visaCategory: true, beneficiaryName: true } },
+            probateCase: { select: { decedentName: true, dateOfDeath: true, personalRepName: true, courtCaseNumber: true } },
+            familyLawCase: { select: { courtDocketNumber: true, custodyArrangement: true } },
+            criminalCase: { select: { defendantName: true, prosecutingAgency: true, caseDocketNumber: true } },
+            appealsCase: { select: { appellateCourt: true, openingBriefDeadline: true, appellateDocketNumber: true, lowerCourtDocketNumber: true } },
+            evictionsCase: { select: { tenantName: true, landlordName: true, propertyAddress: true, monthlyRent: true } },
+            settlementDisbursements: { select: { versions: { select: { grossSettlementAmount: true } } } },
+          },
+        },
         client: { select: { id: true, clientNumber: true, name: true } },
         template: { select: { id: true, templateCode: true, templateName: true, category: true } },
         templateVersion: {
@@ -1373,6 +1403,7 @@ export class DraftService {
         'MISSING_REQUIRED_LEGAL_DATA'
       );
     }
+    this.assertAgreesWithRecord(draft, isPdf ? [] : DraftEngine.extractTextFromDocx(fileBuffer));
     const resolvedStorageKey = isPdf
       ? (draft.pdfStorageKey || draft.docxStorageKey || '')
       : (draft.docxStorageKey || '');
@@ -1413,10 +1444,11 @@ export class DraftService {
       throw AppError.notFound(`Draft '${draftId}' not found.`, 'DRAFT_NOT_FOUND');
     }
     const snapshotFingerprint = this.draftApprovalFingerprint(snapshot);
+    const approverName = (await actorName(currentUser.id)) || currentUser.email || currentUser.id;
 
     // 5. ATOMIC APPROVAL: re-verify state, authorization, and file hash inside one transaction
     //    so Document + DocumentVersion + draft update + audit record commit or roll back together.
-    const { finalizedDoc, updatedDraft } = await prisma.$transaction(
+    const { finalizedDoc, updatedDraft } = await DocumentService.withDocumentNumber(() => prisma.$transaction(
       async (tx) => {
         const current = await tx.documentDraft.findFirst({ where: { id: draft.id } });
         if (!current) {
@@ -1504,7 +1536,7 @@ export class DraftService {
             s3StorageKey: resolvedStorageKey,
             sha256Checksum,
             uploadedByUserId: currentUser.id,
-            revisionNotes: `Approved and finalized from draft '${draft.draftCode}' by attorney ${(currentUser as any).name || currentUser.email || currentUser.id}.`,
+            revisionNotes: `Approved and finalized from draft '${draft.draftCode}' by ${approverName} (${currentUser.role}).`,
           },
         });
 
@@ -1548,6 +1580,7 @@ export class DraftService {
 
         await createAuditLog({
           userId: currentUser.id,
+          userName: approverName,
           userRole: currentUser.role,
           action: 'DOCUMENT_DRAFT_APPROVED',
           resourceType: 'DOCUMENT_DRAFT',
@@ -1557,6 +1590,7 @@ export class DraftService {
             finalDocumentId: doc.id,
             finalDocumentCode: docCode,
             reviewedByUserId: currentUser.id,
+            reviewedByName: approverName,
             reviewedAt: new Date().toISOString(),
             notes: input.notes,
             // What exactly was approved.
@@ -1574,7 +1608,7 @@ export class DraftService {
         return { finalizedDoc: doc, updatedDraft: approved };
       },
       { maxWait: 10000, timeout: 20000 }
-    );
+    ));
 
     // 6. POST-COMMIT, NON-BLOCKING: auto-complete associated review tasks.
     let completedTasksCount = 0;
@@ -1639,6 +1673,31 @@ export class DraftService {
       const t = String(f?.type || '');
       return !['REJECTION_NOTICE', 'TRANSMISSION_EVIDENCE', 'SIGNATURE_EVIDENCE', 'STALE_SOURCE_NOTICE', 'DRAFT_INPUTS', 'REVIEW_REQUEST', 'ENCLOSURES', 'RESOLVED_SNAPSHOT', 'KEPT_FILE'].includes(t);
     });
+  }
+
+  /**
+   * Stops the approval of a document that contradicts the matter record or itself. It reads the file as well as the
+   * typed text, so it also covers wording kept in the template and drafts made before this check existed.
+   */
+  private static assertAgreesWithRecord(draft: any, lines: string[]): void {
+    const facts = matterFacts(draft.matter);
+    const inputs = this.getDraftInputs(draft.missingFieldsFlags);
+    const typedDate = typedIncidentDateConflict(inputs, facts);
+    const found = [
+      ...(typedDate ? [typedDate] : []),
+      ...typedFactConflicts(inputs, draft.matter),
+      ...typedTexts(inputs).flatMap((x) => findWordingConflicts(x.text, facts)),
+      // A finished document may rightly list other matters, as a conflict report does.
+      ...lines.flatMap((line) => findWordingConflicts(line, { ...facts, matterNumbers: [], caseNumbers: [] })),
+    ];
+    const conflicts = found.filter((c, i) => found.findIndex((x) => x.kind === c.kind && x.found === c.found) === i);
+    if (conflicts.length > 0) {
+      throw AppError.unprocessable(
+        `Cannot approve draft '${draft.draftCode}': ${conflicts.map(describeConflict).join('; ')}. Correct the text or the record, then make a new version.`,
+        { conflicts },
+        'DOCUMENT_CONTRADICTS_RECORD'
+      );
+    }
   }
 
   private static draftApprovalFingerprint(d: any): string {
@@ -2222,7 +2281,7 @@ export class DraftService {
     const actorName = actorUser?.name || (currentUser as any).name || currentUser.email || currentUser.id;
     const recordedAt = new Date().toISOString();
 
-    const txResult = await prisma.$transaction(async (tx) => {
+    const txResult = await DocumentService.withDocumentNumber(() => prisma.$transaction(async (tx) => {
       let persistedDoc = targetDoc;
       let createdVersion: any = null;
 
@@ -2326,7 +2385,7 @@ export class DraftService {
       });
 
       return { persistedDoc, createdVersion, signatureEvidence };
-    });
+    }));
 
     const refreshedDraft = draft ? await this.getDraftById(draft.id, currentUser) : null;
     const refreshedDocument = txResult.persistedDoc
