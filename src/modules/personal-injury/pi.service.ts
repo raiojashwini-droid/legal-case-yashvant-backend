@@ -8,6 +8,7 @@ import { screenedMatterConditions } from '../../middleware/matterAccess.js';
 import { Prisma } from '@prisma/client';
 import { AppError } from '../../errors/AppError.js';
 import { createAuditLog } from '../../utils/auditLogger.js';
+import { numberedWrite } from '../../utils/numbered-write.js';
 import { PITreatmentService } from './pi-treatment.service.js';
 import { MatterService } from '../matters/matter.service.js';
 import { TrustApprovalPolicy } from '../trust/trust-approval-policy.js';
@@ -34,6 +35,7 @@ import {
 import { SignAuthorizationInput, UpdateRecordsRequestStatusInput, UpdateVendorAssignmentInput } from './pi.validation.js';
 import { PIWorkflowAutomationService } from './pi.workflow.js';
 import { demandState } from './demand-state.js';
+import { addDays, firmDate, firmDateIn } from '../../utils/firm-time.js';
 
 const ADDITIONAL_RECOVERY = 'PI_ADDITIONAL_RECOVERY_CONFIRMED';
 
@@ -278,21 +280,19 @@ export class PersonalInjuryService {
     RecordTriggers.saved('medicalProvider', { matterId: matter.id, before: null, after: provider }, currentUser);
 
     // Create medical record request record
-    const requestCode = await this.generateRequestCode();
-    const dueDate = new Date();
-    dueDate.setDate(dueDate.getDate() + 30); // 30 days statutory turnaround standard
+    const dueDate = firmDateIn(30); // 30 days statutory turnaround standard
 
-    const recordRequest = await prisma.medicalRecordRequest.create({
+    const recordRequest = await numberedWrite('record-request', async () => prisma.medicalRecordRequest.create({
       data: {
         matterId: matter.id,
         providerId: provider.id,
-        requestCode,
+        requestCode: await this.generateRequestCode(),
         status: 'Drafted',
         authorizationSigned: false,
         requestSentDate: null,
         requestDueDate: dueDate,
       },
-    });
+    }));
 
     // Create workflow task to obtain client signed authorization if requested (Sub-Stage E)
     let authorizationTask = null;
@@ -1035,9 +1035,8 @@ export class PersonalInjuryService {
     };
 
     if (input.status === 'Sent') {
-      const sentDate = input.sentDate ? new Date(input.sentDate) : new Date();
-      const dueDate = new Date(sentDate);
-      dueDate.setDate(dueDate.getDate() + 30); // 30-day statutory turnaround standard
+      const sentDate = input.sentDate ? new Date(input.sentDate) : firmDate();
+      const dueDate = new Date(addDays(sentDate.toISOString().slice(0, 10), 30)); // 30-day statutory turnaround standard
 
       updateData.requestSentDate = sentDate;
       updateData.requestDueDate = dueDate;
@@ -1858,7 +1857,7 @@ export class PersonalInjuryService {
       }
     }
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await numberedWrite('money', () => prisma.$transaction(async (tx) => {
       // Serialize payouts per matter, so two versions cannot both pass the checks below at the same time.
       await tx.$queryRaw`SELECT id FROM matters WHERE id = ${matter.id} FOR UPDATE`;
 
@@ -2271,7 +2270,7 @@ export class PersonalInjuryService {
         idempotent: false,
         totalDisbursed: this.computeTotalDisbursed(execution),
       };
-    });
+    }));
 
     if (!result.idempotent) {
       await createAuditLog({
@@ -2382,7 +2381,7 @@ export class PersonalInjuryService {
         assignedStaffId: input.assignedStaffId || currentUser.id,
         serviceScope: input.serviceScope || input.scopeOfWork || 'General Expert/Vendor Assignment',
         status: input.status || 'ASSIGNED',
-        assignedDate: input.assignedDate ? new Date(input.assignedDate) : new Date(),
+        assignedDate: input.assignedDate ? new Date(input.assignedDate) : firmDate(),
         dueDate: input.dueDate ? new Date(input.dueDate) : null,
         authorizedAmount: new Prisma.Decimal(input.authorizedAmount || 0),
         invoicedAmount: new Prisma.Decimal(input.invoicedAmount || 0),

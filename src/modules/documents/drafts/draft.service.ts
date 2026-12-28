@@ -7,6 +7,7 @@ import { screenedMatterConditions } from '../../../middleware/matterAccess.js';
 import { AppError } from '../../../errors/AppError.js';
 import { actorName, createAuditLog } from '../../../utils/auditLogger.js';
 import { logger } from '../../../utils/logger.js';
+import { setClientVisible } from '../../../utils/late-columns.js';
 import { MatterService } from '../../matters/matter.service.js';
 import { AuthenticatedUser } from '../../auth/auth.types.js';
 import { DraftDataResolver } from './draft.data-resolver.js';
@@ -39,6 +40,7 @@ import {
   DraftRejectionResult,
   DraftSendResult,
 } from './draft.types.js';
+import { addDays, firmDateIn, firmDay } from '../../../utils/firm-time.js';
 
 export class DraftService {
   public static resolveStoragePath(storageKey: string): string {
@@ -1180,9 +1182,7 @@ export class DraftService {
     // 5. Default Due Date (7 days from today if not provided)
     let dueDateStr = input.dueDate;
     if (!dueDateStr) {
-      const d = new Date();
-      d.setDate(d.getDate() + 7);
-      dueDateStr = d.toISOString().split('T')[0];
+      dueDateStr = addDays(firmDay(), 7);
     }
 
     // 6. Create Task via TaskService
@@ -1896,8 +1896,7 @@ export class DraftService {
     }
 
     // 7. Create or reuse correction task for paralegal/drafter (idempotent)
-    const dueDate = new Date();
-    dueDate.setDate(dueDate.getDate() + 2);
+    const dueDate = firmDateIn(2);
 
     let correctionTask: any = await prisma.task.findFirst({
       where: {
@@ -1999,7 +1998,7 @@ export class DraftService {
       },
       include: {
         matter: { select: { id: true, matterNumber: true, title: true, responsibleAttorneyId: true } },
-        client: { select: { id: true, clientNumber: true, name: true } },
+        client: { select: { id: true, clientNumber: true, name: true, email: true } },
         template: { select: { id: true, templateCode: true, templateName: true } },
         templateVersion: { select: { id: true, versionNumber: true } },
         generatedByUser: { select: { id: true, name: true } },
@@ -2126,6 +2125,14 @@ export class DraftService {
         reviewedByUser: { select: { id: true, name: true } },
       },
     });
+
+    // Sending it to the client through the portal is also the decision to show it there, with what goes with it.
+    const toClient = [draft.client?.email, draft.client?.name].some(
+      (own, i) => own && own.trim().toLowerCase() === (i ? input.recipient.name : input.recipient.email)?.trim().toLowerCase()
+    );
+    if (input.channel === 'PORTAL' && toClient && draft.finalDocumentId) {
+      for (const id of [draft.finalDocumentId, ...enclosures.map((e) => e.documentId)]) await setClientVisible(id, true);
+    }
 
     // 9. Audit Logging (with exact cryptographic hash and version)
     await createAuditLog({

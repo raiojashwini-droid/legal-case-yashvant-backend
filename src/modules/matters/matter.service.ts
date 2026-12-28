@@ -1,6 +1,7 @@
 import { prisma } from '../../config/database.js';
 import { AppError } from '../../errors/AppError.js';
 import { createAuditLog } from '../../utils/auditLogger.js';
+import { numberedWrite } from '../../utils/numbered-write.js';
 import {
   CreateMatterInput,
   UpdateMatterInput,
@@ -10,6 +11,7 @@ import {
 } from './matter.validation.js';
 import { MatterResponse, MatterStaffResponse } from './matter.types.js';
 import { contestedMatters, setLitigationContested } from '../../utils/late-columns.js';
+import { withCurrentIncident } from '../../utils/incident-summary.js';
 import { WorkflowRulesService } from '../workflows/workflow-rules.service.js';
 import { AuthenticatedUser } from '../auth/auth.types.js';
 import { normalizePracticeAreaId } from '../../utils/practiceAreaCanonical.js';
@@ -18,6 +20,9 @@ import { isMissingTableError } from '../related-parties/related-party.service.js
 import { DocumentEventBus, buildDomainEventContext } from '../documents/events/event-bus.js';
 import { RecordTriggers } from '../documents/events/catalog-record-triggers.js';
 import { invalidateScreenedMatterCache } from '../../utils/screenedMatterCache.js';
+import { assertMatterCanClose } from './matter-closing.js';
+import { COURT_SUMMARY_SELECT, courtSummary } from '../litigation/court-summary.js';
+import { firmDate } from '../../utils/firm-time.js';
 
 export class MatterService {
   /**
@@ -191,6 +196,7 @@ export class MatterService {
       courtName: raw.courtName || null,
       judge: raw.judge || null,
       caseDocketNumber: raw.caseDocketNumber || null,
+      ...(raw.litigationCase !== undefined ? { court: courtSummary(raw.litigationCase, raw.nextCourtDate) } : {}),
       description: cleanDescription,
       isEthicalWallEnabled,
       ethicalWallExcludedRole,
@@ -315,6 +321,7 @@ export class MatterService {
               user: { select: { id: true, userCode: true, name: true, role: true, title: true } },
             },
           },
+          litigationCase: { select: COURT_SUMMARY_SELECT },
           _count: {
             select: { tasks: true, documents: true, timeEntries: true },
           },
@@ -324,7 +331,7 @@ export class MatterService {
 
     // Extra runtime safety filter
     const visibleMatters = rawMatters.filter((m) => this.isUserAuthorizedForMatter(m, currentUser));
-    const formatted = visibleMatters.map((m) => this.formatMatter(m));
+    const formatted = await withCurrentIncident(visibleMatters.map((m) => this.formatMatter(m)));
 
     return {
       matters: formatted,
@@ -357,6 +364,7 @@ export class MatterService {
             user: { select: { id: true, userCode: true, name: true, role: true, title: true } },
           },
         },
+        litigationCase: { select: COURT_SUMMARY_SELECT },
         _count: {
           select: { tasks: true, documents: true, timeEntries: true },
         },
@@ -375,7 +383,7 @@ export class MatterService {
       );
     }
 
-    return this.formatMatter(matter);
+    return (await withCurrentIncident([this.formatMatter(matter)]))[0];
   }
 
   /**
@@ -496,7 +504,7 @@ export class MatterService {
 
     while (attempts < 3) {
       try {
-        const matterNumber = await this.generateMatterNumber(practiceArea.code);
+        let matterNumber = options.tx ? await this.generateMatterNumber(practiceArea.code) : '';
 
         const write = async (tx: any) => {
           // Initial workflow stage was resolved in the parallel lookup batch above
@@ -515,7 +523,7 @@ export class MatterService {
               flatFeeAmount: input.billingType === 'Flat Fee' ? input.flatFeeAmount : null,
               contingencyPercentage: input.billingType === 'Contingency' ? input.contingencyPercentage : null,
               budget: input.budget || 0,
-              openDate: input.openDate ? new Date(input.openDate) : new Date(),
+              openDate: input.openDate ? new Date(input.openDate) : firmDate(),
               statuteOfLimitations: input.statuteOfLimitations ? new Date(input.statuteOfLimitations) : null,
               nextCourtDate: input.nextCourtDate ? new Date(input.nextCourtDate) : null,
               courtName: input.courtName?.trim() || null,
@@ -594,7 +602,10 @@ export class MatterService {
         };
         newMatter = options.tx
           ? await write(options.tx)
-          : await prisma.$transaction(write, { maxWait: 15000, timeout: 30000 });
+          : await numberedWrite('matter', async () => {
+              matterNumber = await this.generateMatterNumber(practiceArea.code);
+              return prisma.$transaction(write, { maxWait: 15000, timeout: 30000 });
+            });
 
         break;
       } catch (err: any) {
@@ -784,6 +795,10 @@ export class MatterService {
       updatedDescription = this.serializeEthicalWall(cleanDesc, isEnabled, excluded);
     }
 
+    const isConcluding = input.status === 'Concluded' && existing.status !== 'Concluded';
+    const isReopening = input.status !== undefined && input.status !== 'Concluded' && existing.status === 'Concluded';
+    const closedWithOpenItems = isConcluding ? await assertMatterCanClose(prisma, existing.id, Boolean(input.confirmOpenItems)) : null;
+
     // Everything above has been checked, so this is saved first: on a database without the column nothing changes at all.
     if (input.isLitigationContested !== undefined) await setLitigationContested(existing.id, input.isLitigationContested);
 
@@ -807,6 +822,7 @@ export class MatterService {
           : {}),
         ...(input.responsibleAttorneyId !== undefined ? { responsibleAttorneyId: input.responsibleAttorneyId } : {}),
         ...(input.status !== undefined ? { status: input.status } : {}),
+        ...(isConcluding ? { closeDate: firmDate() } : isReopening ? { closeDate: null } : {}),
         ...(input.billingType !== undefined ? { billingType: input.billingType } : {}),
         ...(resolvedHourlyRate !== undefined ? { hourlyRate: resolvedHourlyRate } : {}),
         ...(resolvedFlatFeeAmount !== undefined ? { flatFeeAmount: resolvedFlatFeeAmount } : {}),
@@ -820,6 +836,7 @@ export class MatterService {
         ...(updatedDescription !== undefined ? { description: updatedDescription } : {}),
       },
       include: {
+        litigationCase: { select: COURT_SUMMARY_SELECT },
         client: { select: { id: true, clientNumber: true, name: true } },
         practiceArea: { select: { id: true, name: true, code: true, brandColor: true } },
         responsibleAttorney: { select: { id: true, name: true, title: true, role: true } },
@@ -841,6 +858,7 @@ export class MatterService {
       details: {
         matterNumber: updated.matterNumber,
         changes: input,
+        ...(closedWithOpenItems ? { closedWithOpenItems } : {}),
       },
       ipAddress: updaterContext.ipAddress,
       userAgent: updaterContext.userAgent,
@@ -848,7 +866,7 @@ export class MatterService {
     // Ethical Wall metadata or ownership may have changed -> refresh screened-matter cache
     invalidateScreenedMatterCache();
 
-    if (input.status === 'Concluded') {
+    if (isConcluding) {
       DocumentEventBus.emitAsync(
         'catalog.closing_checklist_reaches_review',
         { matterId: updated.id },
@@ -871,22 +889,24 @@ export class MatterService {
   ): Promise<MatterResponse> {
     const existing = await this.getMatterByIdOrNumber(idOrNumber, updaterUser);
 
-    const isConcluding = input.status === 'Concluded';
+    const isConcluding = input.status === 'Concluded' && existing.status !== 'Concluded';
 
-    const { updated, stageMove } = await prisma.$transaction(async (tx) => {
+    const { updated, stageMove, closedWithOpenItems } = await prisma.$transaction(async (tx) => {
       // Two people moving the same matter are handled one after the other.
       await tx.$queryRaw`SELECT id FROM matters WHERE id = ${existing.id} FOR UPDATE`;
       // No stage, or null, means "only the status changes": screens send null when they do not name a stage.
       const move = input.currentStageId ? await this.planStageMove(tx, existing.id, input.currentStageId) : null;
+      const openItems = isConcluding ? await assertMatterCanClose(tx, existing.id, Boolean(input.confirmOpenItems)) : null;
 
       const matter = await tx.matter.update({
         where: { id: existing.id },
         data: {
           status: input.status,
           ...(move ? { currentStageId: move.to.id } : {}),
-          closeDate: isConcluding ? new Date() : (existing.status === 'Concluded' ? null : undefined),
+          closeDate: isConcluding ? firmDate() : existing.status === 'Concluded' && input.status !== 'Concluded' ? null : undefined,
         },
         include: {
+          litigationCase: { select: COURT_SUMMARY_SELECT },
           client: { select: { id: true, clientNumber: true, name: true } },
           practiceArea: { select: { id: true, name: true, code: true, brandColor: true } },
           responsibleAttorney: { select: { id: true, name: true, title: true, role: true } },
@@ -909,7 +929,7 @@ export class MatterService {
           },
         });
       }
-      return { updated: matter, stageMove: move };
+      return { updated: matter, stageMove: move, closedWithOpenItems: openItems };
     });
 
     await createAuditLog({
@@ -925,6 +945,7 @@ export class MatterService {
         newStatus: input.status,
         ...(stageMove ? { fromStage: stageMove.from?.stageName || null, toStage: stageMove.to.stageName } : {}),
         ...(stageMove?.branch ? { branchRule: stageMove.branch.name } : {}),
+        ...(closedWithOpenItems ? { closedWithOpenItems } : {}),
       },
       ipAddress: updaterContext.ipAddress,
       userAgent: updaterContext.userAgent,
@@ -937,7 +958,7 @@ export class MatterService {
         ? await WorkflowRulesService.createStageTasks(updated.id, stageMove.to, { userId: updaterUser.id, userRole: updaterUser.role })
         : null;
 
-    if (input.status === 'Concluded') {
+    if (isConcluding) {
       DocumentEventBus.emitAsync(
         'catalog.closing_checklist_reaches_review',
         { matterId: updated.id },

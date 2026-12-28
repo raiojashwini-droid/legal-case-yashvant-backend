@@ -4,12 +4,14 @@ import { AuthenticatedUser } from '../auth/auth.types.js';
 import { Prisma } from '@prisma/client';
 import { AppError } from '../../errors/AppError.js';
 import { createAuditLog } from '../../utils/auditLogger.js';
+import { numberedWrite } from '../../utils/numbered-write.js';
 import { TrustApprovalPolicy } from '../trust/trust-approval-policy.js';
 import { LedgerService } from '../ledger/ledger.service.js';
 import { TRUST_JOURNAL_SOURCE } from '../trust/trust.service.js';
 import { CreateInvoiceInput, UpdateInvoiceStatusInput, RecordPaymentInput, AllocatePaymentsInput } from './billing.validation.js';
 import { InvoiceResponse, InvoiceListQuery, PaymentRecordResponse } from './billing.types.js';
 import { DocumentEventBus, buildDomainEventContext } from '../documents/events/event-bus.js';
+import { firmDate, firmDay } from '../../utils/firm-time.js';
 
 export class BillingService {
   private static async generateInvoiceNumber(client: any = prisma): Promise<string> {
@@ -181,7 +183,7 @@ export class BillingService {
     }
 
     // Perform validation, concurrency locking, invoice creation, and billing status updates in an atomic transaction
-    const invoice = await prisma.$transaction(async (tx) => {
+    const invoice = await numberedWrite('money', () => prisma.$transaction(async (tx) => {
       // 1. Time entries validation and concurrency locking
       if (rawTimeIds.length > 0) {
         // Concurrency row lock: prevent race conditions from concurrent invoice requests
@@ -399,7 +401,7 @@ export class BillingService {
       }
 
       return createdInvoice;
-    });
+    }));
 
     await createAuditLog({
       userId: context.userId,
@@ -518,7 +520,7 @@ export class BillingService {
         if (existingArJournal) {
           await LedgerService.executePostJournal(
             {
-              transactionDate: new Date().toISOString().split('T')[0],
+              transactionDate: firmDay(),
               memo: `Invoice Void Reversal - ${inv.invoiceNumber}`,
               entries: [
                 {
@@ -589,7 +591,7 @@ export class BillingService {
     context: { userId: string; userRole: string; ipAddress?: string; userAgent?: string }
   ): Promise<{ payment: PaymentRecordResponse; invoice: InvoiceResponse }> {
     if (input.paymentMethod === 'Trust Transfer') await TrustApprovalPolicy.assertDirectPaymentAllowed(input.amount);
-    const applied = await prisma.$transaction((tx) => this.applyPayment(input, context, tx));
+    const applied = await numberedWrite('money', () => prisma.$transaction((tx) => this.applyPayment(input, context, tx)));
     return this.reportPayment(applied, input, context);
   }
 
@@ -613,7 +615,7 @@ export class BillingService {
       await TrustApprovalPolicy.assertDirectPaymentAllowed(totalAllocated);
     }
 
-    const appliedBatch = await prisma.$transaction(async (tx) => {
+    const appliedBatch = await numberedWrite('money', () => prisma.$transaction(async (tx) => {
       const targetInvoices = await tx.invoice.findMany({
         where: { id: { in: input.allocations.map((a) => a.invoiceId) } },
         select: { id: true, clientId: true },
@@ -657,7 +659,7 @@ export class BillingService {
         results.push({ applied, itemInput });
       }
       return results;
-    });
+    }));
 
     const payments: PaymentRecordResponse[] = [];
     const invoices: InvoiceResponse[] = [];
@@ -791,7 +793,7 @@ export class BillingService {
         where: { id: subLedger.id },
         data: {
           balance: newTrustBal.toNumber(),
-          lastAuditDate: new Date(),
+          lastAuditDate: firmDate(),
         },
       });
 

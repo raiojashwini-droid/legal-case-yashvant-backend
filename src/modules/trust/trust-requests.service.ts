@@ -11,6 +11,7 @@ import { prisma } from '../../config/database.js';
 import { AppError } from '../../errors/AppError.js';
 import { getScreenedMatterIds } from '../../middleware/matterAccess.js';
 import { createAuditLog } from '../../utils/auditLogger.js';
+import { numberedWrite } from '../../utils/numbered-write.js';
 import { RecordTriggers } from '../documents/events/catalog-record-triggers.js';
 import { databaseUpdateRequired } from '../../utils/late-columns.js';
 import { AuthenticatedUser } from '../auth/auth.types.js';
@@ -19,6 +20,7 @@ import { MatterService } from '../matters/matter.service.js';
 import { TrustApprovalPolicy } from './trust-approval-policy.js';
 import { TrustService } from './trust.service.js';
 import { CreateTrustRequestInput } from './trust.validation.js';
+import { firmDay } from '../../utils/firm-time.js';
 
 type Meta = { ipAddress?: string; userAgent?: string };
 
@@ -198,7 +200,7 @@ export class TrustRequestsService {
     const context = { userId: user.id, userRole: user.role, ...meta, approvedRequestId: request.id };
     const amount = Number(request.amount);
 
-    const { row, report } = await prisma.$transaction(async (tx) => {
+    const { row, report } = await numberedWrite('money', () => prisma.$transaction(async (tx) => {
       await this.lockPending(id, tx);
       const paid = await this.pay(request, amount, user, context, tx);
       const updated = await tx.trustDisbursementRequest.update({
@@ -213,7 +215,7 @@ export class TrustRequestsService {
         include: INCLUDE,
       });
       return { row: updated, report: paid.report };
-    });
+    }));
 
     await this.audit('TRUST_PAYMENT_APPROVED', row, user, meta, {
       requestedByUserId: request.requestedByUserId,
@@ -239,7 +241,7 @@ export class TrustRequestsService {
         paymentMethod: 'Trust Transfer' as const,
         destinationAccount: 'Operating Account (1010)' as const,
         transactionReference: request.sourceReference,
-        receivedDate: new Date().toISOString().split('T')[0],
+        receivedDate: firmDay(),
       };
       const applied = await BillingService.applyPayment(input, context, tx);
       return { trustTransactionId: applied.trustTransactionId!, report: () => BillingService.reportPayment(applied, input, context) };
