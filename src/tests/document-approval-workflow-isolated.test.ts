@@ -4,6 +4,7 @@
  * Run: TEST_DATABASE_URL=... tsx <this file>
  */
 import assert from 'assert/strict';
+import crypto from 'crypto';
 import { rm } from 'fs/promises';
 import path from 'path';
 import { startIsolated, ApiResult } from './isolated-harness.js';
@@ -11,7 +12,7 @@ import { startIsolated, ApiResult } from './isolated-harness.js';
 async function main() {
   const t = await startIsolated();
   const { prisma, api, tokens, users, newClient, newMatter, test, finish } = t;
-  const { DraftEngine, DRAFT_MARK } = await import('../modules/documents/drafts/draft.engine.js');
+  const { DraftEngine, DRAFT_MARK, AI_NOTE } = await import('../modules/documents/drafts/draft.engine.js');
   const { StorageService } = await import('../modules/documents/storage/storage.service.js');
   const [atty, para, bill, admin] = [tokens.attorney, tokens.paralegal, tokens.billing, tokens.super_admin];
   const attorneyName = `Isolated attorney ${t.run}`;
@@ -236,14 +237,15 @@ async function main() {
       return x;
     };
     assert.ok(textOf(await get('docx')).startsWith(DRAFT_MARK));
-    assert.ok((await pdfText(await get('pdf'))).includes(DRAFT_MARK));
+    const draftPdf = await pdfText(await get('pdf'));
+    assert.ok(draftPdf.includes(DRAFT_MARK) && draftPdf.includes(AI_NOTE));
     ok(await api('POST', `/documents/drafts/${d.id}/approve`, atty, { notes: 'Read and approved' }));
     const row = await prisma.documentDraft.findUniqueOrThrow({ where: { id: d.id }, include: { reviewedByUser: true } });
     assert.equal(row.reviewedByUser!.name, attorneyName);
     assert.ok(row.reviewedAt && row.finalDocumentId);
     assert.ok(!textOf(await get('docx')).includes(DRAFT_MARK));
     const pdf = await pdfText(await get('pdf'));
-    for (const own of [DRAFT_MARK, d.draftCode, 'CONFIDENTIAL LEGAL INSTRUMENT']) assert.ok(!pdf.includes(own), own);
+    for (const own of [DRAFT_MARK, AI_NOTE, d.draftCode, 'CONFIDENTIAL LEGAL INSTRUMENT']) assert.ok(!pdf.includes(own), own);
     const version = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: row.finalDocumentId! } });
     const log = await prisma.auditLog.findFirstOrThrow({ where: { action: 'DOCUMENT_DRAFT_APPROVED', resourceId: d.id } });
     assert.equal((log.details as any).sha256Checksum, version.sha256Checksum);
@@ -271,13 +273,23 @@ async function main() {
     assert.equal((await prisma.documentVersion.findFirstOrThrow({ where: { documentId: approved.documentId } })).sha256Checksum, approved.checksum);
   });
 
-  await test('Files: a lost approved file is rebuilt only if identical, and a failed save leaves no draft behind', async () => {
+  await test('Files: a lost approved file comes back only if identical, and a failed save leaves no draft behind', async () => {
     const url = `/documents/drafts/${approved.id}/download?format=docx`;
     await lose(approved.docxKey);
     ok(await api('GET', url, para));
     await lose(approved.docxKey);
     await prisma.matter.update({ where: { id: open.id }, data: { title: 'Another title' } });
+    ok(await api('GET', url, para)); // the copy kept with the draft, not one made from the changed matter
+    const back = crypto.createHash('sha256').update(await StorageService.readFile(approved.docxKey)).digest('hex');
+    assert.equal(await prisma.documentVersion.count({ where: { documentId: approved.documentId, sha256Checksum: back } }), 1);
+
+    // Without a kept copy it could only be made from the changed matter, so it is refused
+    const { missingFieldsFlags: flags } = await prisma.documentDraft.findUniqueOrThrow({ where: { id: approved.id } });
+    const setFlags = (value: any) => prisma.documentDraft.update({ where: { id: approved.id }, data: { missingFieldsFlags: value } });
+    await setFlags((flags as any[]).filter((f) => f?.type !== 'KEPT_FILE'));
+    await lose(approved.docxKey);
     refused(await api('GET', url, para), 409, 'APPROVED_FILE_MISSING');
+    await setFlags(flags);
     await prisma.matter.update({ where: { id: open.id }, data: { title: open.title } });
 
     const doc = await prisma.documentVersion.findFirstOrThrow({ where: { documentId: approved.documentId } });
